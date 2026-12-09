@@ -852,3 +852,31 @@ form[data-kind="task"] .event-only, form[data-kind="event"] .task-only { display
   .gc-chart { gap: 6px; padding: 6px; }
   .gc-edit { gap: 10px; max-width: 620px; margin: 0 auto; }
 }
+
+/* Protocol table (pasted from a note) */
+.block.table-block { border-left-color: var(--done); }
+.table-wrap { overflow-x: auto; margin: 4px 0 8px; -webkit-overflow-scrolling: touch; }
+.note-table { border-collapse: collapse; font-size: 0.88rem; text-align: left; }
+.note-table th, .note-table td {
+  border: 1px solid var(--line); padding: 6px 9px; min-width: 44px;
+  vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.note-table th { font-weight: 700; background: var(--bg); }
+.note-table [contenteditable]:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.table-block .hint { margin: 0 0 8px; }
+.table-block .variant-toggles { margin-bottom: 8px; }
+.table-tab {
+  padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px;
+  background: none; color: var(--muted); font-size: 0.8rem; font-weight: 600;
+}
+.table-tab.has::after { content: " ●"; font-size: 0.6em; vertical-align: middle; }
+.table-tab.on { border-color: var(--done); color: var(--done); }
+.table-paste {
+  display: block; width: 100%; padding: 10px; resize: none; overflow: hidden;
+  border: 1px dashed var(--muted); border-radius: 10px; background: none;
+  font: inherit; font-size: 0.88rem; color: var(--text); text-align: center;
+}
+.table-paste:focus { outline: none; border-color: var(--accent); border-style: solid; }
+.run-table { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.run-table summary { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); cursor: pointer; }
+.run-table .table-wrap { margin: 8px 0 0; }

@@ -12,6 +12,7 @@
   let selecting = false; // editor "Select" mode
   const selected = new Set(); // block ids picked in Select mode
   let trail = []; // parent protocol ids when you open a nested protocol
+  let tableTab = ""; // whose table the editor shows: "" (default) or a preset id
 
   // Small DOM builder: el("div", { className: "x", onclick: fn }, child, "text")
   function el(tag, props, ...children) {
@@ -25,6 +26,9 @@
     children.flat().forEach((c) => { if (c != null && c !== false) node.append(c); });
     return node;
   }
+
+  // replaceChildren that skips nulls (it would print them as "null").
+  const setKids = (node, ...kids) => node.replaceChildren(...kids.filter((k) => k != null));
 
   // ---- formatting ----
   function fmtDuration(sec) {
@@ -144,7 +148,7 @@
 
   function go(next, id) {
     if (next === "list") trail = [];
-    if (next !== "editor" || id !== currentId) { selecting = false; selected.clear(); }
+    if (next !== "editor" || id !== currentId) { selecting = false; selected.clear(); tableTab = ""; }
     screen = next;
     if (id !== undefined) currentId = id;
     renderAll(true);
@@ -321,7 +325,7 @@
     }));
     const remove = (v) => { b.presets = b.presets.filter((x) => presetKey(x) !== presetKey(v)); saveNow(p); };
 
-    box.replaceChildren(
+    setKids(box,
       el("span", { className: "preset-title" }, n > 1 ? `Quick picks · one value per blank (${n})` : "Quick picks for the blank"),
       b.presets.length ? el("div", { className: "preset-tags" }, b.presets.map((v) => el("span", { className: "preset-tag" },
         el("button", { type: "button", className: "preset-val", title: "Edit", onclick: () => {
@@ -379,6 +383,7 @@
     }
 
     const list = el("ol", { className: `block-list${selecting ? " selecting" : ""}` });
+    if (!selecting) list.append(tableCard(p));
     p.blocks.forEach((b, i) => list.append(selecting ? selectCard(p, b, i) : blockCard(p, b, i)));
     if (!p.blocks.length) list.append(el("li", { className: "empty" }, "Add action and wait blocks to build the protocol."));
     root.append(list);
@@ -399,6 +404,97 @@
 
     root.append(el("button", { type: "button", className: "delete-protocol", onclick: () => removeProtocol(p) }, "Delete protocol"));
     root.querySelectorAll("textarea").forEach(autoGrow);
+  }
+
+  // ---- table ----
+  // A table pasted from a note (OneNote, Excel, ...) sits above step 1.
+  // p.tables maps "" (the default) or a preset id to rows of cell text; a
+  // preset without its own table shows the default one.
+  const tableFor = (p, v) => (v && p.tables?.[v.id]) || p.tables?.[""] || null;
+
+  function parseTable(data) {
+    const html = data.getData("text/html");
+    const table = html && new DOMParser().parseFromString(html, "text/html").querySelector("table");
+    const cellText = (cell) => {
+      const c = cell.cloneNode(true);
+      const walker = document.createTreeWalker(c, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) n.nodeValue = n.nodeValue.replace(/\s+/g, " ");
+      c.querySelectorAll("br").forEach((x) => x.replaceWith("\n"));
+      c.querySelectorAll("p, div, li").forEach((x) => x.append("\n"));
+      return c.textContent.split("\n").map((line) => line.trim()).filter(Boolean).join("\n");
+    };
+    let rows = [];
+    if (table) {
+      rows = [...table.rows].map((tr) => [...tr.cells].map(cellText));
+    } else {
+      const text = data.getData("text/plain").replace(/\r/g, "");
+      if (text.trim()) rows = text.split("\n").map((line) => line.split("\t").map((c) => c.trim()));
+    }
+    rows = rows.filter((r) => r.some(Boolean));
+    const width = Math.max(0, ...rows.map((r) => r.length));
+    return width ? rows.map((r) => [...r, ...Array(width - r.length).fill("")]) : null;
+  }
+
+  // The table itself; with onEdit, cells can be typed in.
+  function tableView(rows, onEdit) {
+    return el("div", { className: "table-wrap" },
+      el("table", { className: "note-table" },
+        el("tbody", {}, rows.map((row, r) => el("tr", {}, row.map((text, c) => {
+          const td = el(r === 0 ? "th" : "td", {}, text);
+          if (onEdit) {
+            td.contentEditable = "true";
+            try { td.contentEditable = "plaintext-only"; } catch (e) { /* older browsers */ }
+            td.addEventListener("input", () => { row[c] = td.innerText.replace(/\n+$/, "").trim(); onEdit(); });
+          }
+          return td;
+        }))))));
+  }
+
+  function tableCard(p) {
+    const li = el("li", { className: "block table-block" });
+    const paint = () => {
+      const vs = p.variants || [];
+      if (!vs.some((v) => v.id === tableTab)) tableTab = "";
+      const tab = vs.find((v) => v.id === tableTab);
+      const own = p.tables?.[tableTab];
+      const shown = own || p.tables?.[""];
+      const set = (rows) => {
+        p.tables = p.tables || {};
+        if (rows) p.tables[tableTab] = rows; else delete p.tables[tableTab];
+        if (!Object.keys(p.tables).length) delete p.tables;
+        saveNow(p);
+        paint();
+      };
+      const tabBtn = (id, name) => el("button", {
+        type: "button", className: `table-tab${id === tableTab ? " on" : ""}${p.tables?.[id] ? " has" : ""}`,
+        "aria-pressed": String(id === tableTab), onclick: () => { tableTab = id; paint(); },
+      }, name);
+      setKids(li,
+        el("div", { className: "block-head" },
+          el("span", { className: "step-no" }, "▦"),
+          el("span", { className: "block-kind" }, "Table"),
+          el("span", { className: "spacer" }),
+          own ? el("button", { type: "button", className: "mini danger", "aria-label": "Remove table", onclick: () => {
+            if (confirm(tab ? `Remove the table for “${tab.name}”?` : "Remove this table?")) set(null);
+          } }, "✕") : null),
+        vs.length ? el("div", { className: "variant-toggles" },
+          el("span", { className: "preset-title" }, "For"),
+          tabBtn("", "Default"), vs.map((v) => tabBtn(v.id, v.name))) : null,
+        shown ? tableView(shown, own ? () => saveSoon(p) : null) : null,
+        shown && !own ? el("p", { className: "hint" }, `Showing the Default table. Paste below to give “${tab.name}” its own.`) : null,
+        el("textarea", {
+          className: "table-paste", rows: 1, "aria-label": "Paste a table",
+          placeholder: own ? "Paste here to replace this table" : "Tap here and paste a table copied from your notes",
+          onpaste: (e) => {
+            e.preventDefault();
+            const rows = parseTable(e.clipboardData);
+            if (rows) set(rows); else window.TS.showToast("No table found in what you pasted.");
+          },
+          oninput: (e) => { e.target.value = ""; },
+        }));
+    };
+    paint();
+    return li;
   }
 
   // ---- protocol presets ----
@@ -428,6 +524,7 @@
           el("button", { type: "button", className: "preset-x", "aria-label": `Remove ${v.name}`, onclick: () => {
             if (!confirm(`Remove the preset “${v.name}”? Its values are deleted too.`)) return;
             p.variants = vs.filter((x) => x !== v);
+            if (p.tables) { delete p.tables[v.id]; if (!Object.keys(p.tables).length) delete p.tables; }
             p.blocks.forEach((b) => {
               if (b.skip) { b.skip = b.skip.filter((id) => id !== v.id); if (!b.skip.length) delete b.skip; }
               if (b.values) delete b.values[v.id];
@@ -452,7 +549,7 @@
         saveNow(p);
         paint();
       };
-      box.replaceChildren(
+      setKids(box,
         el("div", { className: "variant-toggles" },
           el("span", { className: "preset-title" }, "In"),
           vs.map((v) => el("button", {
@@ -791,6 +888,7 @@
   }
   async function copyProtocol(p, variantName) {
     const items = bulletTree(p, variantName);
+    const rows = tableFor(p, findVariant(p, variantName));
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
     const font = "font-family:Calibri,sans-serif;font-size:11pt";
     const html = (list) => `<ul style="${font};margin-top:0;margin-bottom:0">${list.map((it) =>
@@ -798,8 +896,12 @@
     const plain = (list, depth = 0) => list.map((it) =>
       `${"\t".repeat(depth)}• ${it.text.replace(/\n/g, " ")}\n${it.children ? plain(it.children, depth + 1) : ""}`).join("");
     const conclusion = `<p style="${font};margin:0"><b>Conclusion:</b></p>`;
-    const htmlText = `<html><body><!--StartFragment-->${html(items)}${conclusion}<!--EndFragment--></body></html>`;
-    const plainText = `${plain(items)}Conclusion:\n`;
+    const cell = `${font};border:1pt solid #a3a3a3;padding:4pt;vertical-align:top`;
+    const tableHtml = rows ? `<table style="border-collapse:collapse;${font}">${rows.map((r) =>
+      `<tr>${r.map((c) => `<td style="${cell}">${esc(c)}</td>`).join("")}</tr>`).join("")}</table>` : "";
+    const tablePlain = rows ? `${rows.map((r) => r.map((c) => c.replace(/\n/g, " ")).join("\t")).join("\n")}\n\n` : "";
+    const htmlText = `<html><body><!--StartFragment-->${tableHtml}${html(items)}${conclusion}<!--EndFragment--></body></html>`;
+    const plainText = `${tablePlain}${plain(items)}Conclusion:\n`;
     try {
       await navigator.clipboard.write([new ClipboardItem({
         "text/html": new Blob([htmlText], { type: "text/html" }),
@@ -808,7 +910,7 @@
     } catch (e) {
       // Older browsers: copy a hidden rendered list the old way.
       const box = el("div", { contentEditable: "true", style: "position:fixed;left:-9999px;top:0" });
-      box.innerHTML = html(items) + conclusion;
+      box.innerHTML = tableHtml + html(items) + conclusion;
       document.body.append(box);
       const range = document.createRange();
       range.selectNodeContents(box);
@@ -834,7 +936,7 @@
     blocks.forEach((b, i) => { if (b.fill && b.fill.some(Boolean)) fills[i] = b.fill.map((x) => x || ""); });
     run = {
       protocolId: p.id, title: variant ? `${titleOf(p)} · ${variant.name}` : titleOf(p),
-      blocks, fills,
+      blocks, fills, table: tableFor(p, variant),
       index: 0, startedAt: Date.now(), stepStart: 0, waitEnd: null, pausedLeft: null,
     };
     enterStep(0, Date.now());
@@ -971,6 +1073,7 @@
         run = null; saveRun(); go("list", null);
       } }, "Stop") : null));
     root.append(el("h2", { className: "run-title" }, run.title));
+    if (run.table) root.append(el("details", { className: "run-table", open: true }, el("summary", {}, "Table"), tableView(run.table)));
 
     if (!b) {
       const mins = Math.round((run.finishedAt - run.startedAt) / 60000);
