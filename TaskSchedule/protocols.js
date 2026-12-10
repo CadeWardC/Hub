@@ -13,6 +13,7 @@
   const selected = new Set(); // block ids picked in Select mode
   let trail = []; // parent protocol ids when you open a nested protocol
   let tableTab = ""; // whose table the editor shows: "" (default) or a preset id
+  let cardTab = "table"; // the Table card's tab: table | calc
 
   // Small DOM builder: el("div", { className: "x", onclick: fn }, child, "text")
   function el(tag, props, ...children) {
@@ -148,7 +149,7 @@
 
   function go(next, id) {
     if (next === "list") trail = [];
-    if (next !== "editor" || id !== currentId) { selecting = false; selected.clear(); tableTab = ""; }
+    if (next !== "editor" || id !== currentId) { selecting = false; selected.clear(); tableTab = ""; cardTab = "table"; }
     screen = next;
     if (id !== undefined) currentId = id;
     renderAll(true);
@@ -450,6 +451,129 @@
         }))))));
   }
 
+  // ---- calculations ----
+  // p.calcs: [{ id, name, expr, unit }], worked out top to bottom. A formula
+  // can use numbers, + - * / ^ ( ), round/sqrt/abs/min/max/ceil/floor, table
+  // cells like B2 (column letter + row number, read from the table of the
+  // preset in use) and the names of the calculations above it.
+  const CALC_FN = {
+    round: (x, d = 0) => Math.round(x * 10 ** d) / 10 ** d,
+    sqrt: Math.sqrt, abs: Math.abs, min: Math.min, max: Math.max, ceil: Math.ceil, floor: Math.floor,
+  };
+  function calcEval(expr, vars, table) {
+    const src = expr.replace(/[×✕]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-");
+    const names = Object.keys(vars).sort((a, b) => b.length - a.length);
+    let i = 0;
+    const ws = () => { while (/\s/.test(src[i] || "")) i++; };
+    const fail = (msg) => { throw new Error(msg); };
+    const close = () => { ws(); if (src[i++] !== ")") fail("Missing )"); };
+    const primary = () => {
+      ws();
+      if (src[i] === "(") { i++; const v = sum(); close(); return v; }
+      if (src[i] === "-") { i++; return -power(); }
+      const num = /^(\d+\.?\d*|\.\d+)/.exec(src.slice(i));
+      if (num) { i += num[0].length; return parseFloat(num[0]); }
+      const rest = src.slice(i).toLowerCase();
+      const name = names.find((n) => rest.startsWith(n) && !/[a-z0-9_]/.test(rest[n.length] || ""));
+      if (name) { i += name.length; if (vars[name] == null) fail(`“${name}” has no result`); return vars[name]; }
+      const word = (/^[a-z_][a-z0-9_]*/.exec(rest) || [""])[0];
+      if (!word) fail(i < src.length ? `Unexpected “${src[i]}”` : "Not finished");
+      i += word.length;
+      if (CALC_FN[word]) {
+        ws();
+        if (src[i++] !== "(") fail(`${word} needs ( )`);
+        const args = [sum()];
+        for (ws(); src[i] === ","; ws()) { i++; args.push(sum()); }
+        close();
+        return CALC_FN[word](...args);
+      }
+      const cell = /^([a-z]{1,2})(\d+)$/.exec(word);
+      if (!cell) fail(`Don't know “${word}”`);
+      const ref = word.toUpperCase();
+      const col = [...cell[1]].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 96, 0) - 1;
+      const text = table?.[cell[2] - 1]?.[col];
+      if (text == null) fail(`No cell ${ref}`);
+      const n = /-?(\d+\.?\d*|\.\d+)/.exec(text.replace(/,/g, ""));
+      if (!n) fail(`${ref} has no number`);
+      return parseFloat(n[0]);
+    };
+    const power = () => { const base = primary(); ws(); if (src[i] === "^") { i++; return base ** power(); } return base; };
+    const product = () => {
+      let v = power();
+      for (ws(); src[i] === "*" || src[i] === "/"; ws()) v = src[i++] === "*" ? v * power() : v / power();
+      return v;
+    };
+    function sum() {
+      let v = product();
+      for (ws(); src[i] === "+" || src[i] === "-"; ws()) v = src[i++] === "+" ? v + product() : v - product();
+      return v;
+    }
+    const v = sum();
+    ws();
+    if (i < src.length) fail(`Unexpected “${src[i]}”`);
+    if (!Number.isFinite(v)) fail("Not a number");
+    return v;
+  }
+  // Every calculation's result, in order: [{ name, text }] or { error }.
+  function runCalcs(p, table) {
+    const vars = {};
+    return (p.calcs || []).map((c, k) => {
+      const name = (c.name || "").trim() || `Calculation ${k + 1}`;
+      const key = (c.name || "").trim().toLowerCase();
+      if (!(c.expr || "").trim()) { if (key) vars[key] = null; return { name, text: "" }; }
+      try {
+        const value = calcEval(c.expr, vars, table);
+        if (key) vars[key] = value;
+        return { name, value, text: `${+value.toPrecision(6)}${c.unit ? ` ${c.unit.trim()}` : ""}` };
+      } catch (e) {
+        if (key) vars[key] = null;
+        return { name, error: e.message, text: "" };
+      }
+    });
+  }
+  const calcLines = (list) => (list || []).filter((c) => c.text).map((c) => `${c.name} = ${c.text}`);
+
+  function calcEditor(p, table) {
+    const box = el("div", { className: "calc-box" });
+    const paint = () => {
+      const calcs = p.calcs || [];
+      const outs = [];
+      const refresh = () => runCalcs(p, table).forEach((r, k) => {
+        outs[k].textContent = r.error || (r.text ? `= ${r.text}` : "");
+        outs[k].classList.toggle("bad", !!r.error);
+      });
+      const field = (c, key, props) => el("input", {
+        ...props, value: c[key] || "", autocomplete: "off", autocapitalize: "off", spellcheck: false,
+        oninput: (e) => { c[key] = e.target.value; saveSoon(p); refresh(); },
+      });
+      setKids(box,
+        el("ol", { className: "calc-list" }, calcs.map((c, k) => {
+          outs[k] = el("output", { className: "calc-out" });
+          return el("li", { className: "calc-row" },
+            field(c, "name", { className: "calc-name", placeholder: `Name ${k + 1}`, maxLength: 40, "aria-label": "Name" }),
+            field(c, "expr", { className: "calc-expr", placeholder: k ? "e.g. B2 * 3 or a name above" : "e.g. B2 * 3", "aria-label": "Formula" }),
+            field(c, "unit", { className: "calc-unit", placeholder: "unit", maxLength: 12, "aria-label": "Unit" }),
+            el("button", { type: "button", className: "mini danger", "aria-label": "Delete calculation", onclick: () => {
+              p.calcs = calcs.filter((x) => x !== c);
+              if (!p.calcs.length) delete p.calcs;
+              saveNow(p);
+              paint();
+            } }, "✕"),
+            outs[k]);
+        })),
+        el("button", { type: "button", className: "add-blank", onclick: () => {
+          p.calcs = [...calcs, { id: uid(), name: "", expr: "", unit: "" }];
+          saveNow(p);
+          paint();
+          box.querySelector(".calc-row:last-child .calc-name").focus();
+        } }, "+ Calculation"),
+        el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it."));
+      refresh();
+    };
+    paint();
+    return box;
+  }
+
   function tableCard(p) {
     const li = el("li", { className: "block table-block" });
     const paint = () => {
@@ -472,14 +596,18 @@
       setKids(li,
         el("div", { className: "block-head" },
           el("span", { className: "step-no" }, "▦"),
-          el("span", { className: "block-kind" }, "Table"),
+          el("div", { className: "card-tabs", role: "tablist" }, [["table", "Table"], ["calc", `Calculations${(p.calcs || []).length ? ` (${p.calcs.length})` : ""}`]].map(([id, name]) => el("button", {
+            type: "button", role: "tab", className: `card-tab${cardTab === id ? " on" : ""}`, "aria-selected": String(cardTab === id),
+            onclick: () => { cardTab = id; paint(); },
+          }, name))),
           el("span", { className: "spacer" }),
-          own ? el("button", { type: "button", className: "mini danger", "aria-label": "Remove table", onclick: () => {
+          own && cardTab === "table" ? el("button", { type: "button", className: "mini danger", "aria-label": "Remove table", onclick: () => {
             if (confirm(tab ? `Remove the table for “${tab.name}”?` : "Remove this table?")) set(null);
           } }, "✕") : null),
         vs.length ? el("div", { className: "variant-toggles" },
           el("span", { className: "preset-title" }, "For"),
           tabBtn("", "Default"), vs.map((v) => tabBtn(v.id, v.name))) : null,
+        ...(cardTab === "calc" ? [calcEditor(p, shown)] : [
         shown ? tableView(shown, own ? () => saveSoon(p) : null) : null,
         shown && !own ? el("p", { className: "hint" }, `Showing the Default table. Paste below to give “${tab.name}” its own.`) : null,
         el("textarea", {
@@ -491,7 +619,7 @@
             if (rows) set(rows); else window.TS.showToast("No table found in what you pasted.");
           },
           oninput: (e) => { e.target.value = ""; },
-        }));
+        })]));
     };
     paint();
     return li;
@@ -899,8 +1027,11 @@
     const cell = `${font};border:1pt solid #a3a3a3;padding:4pt;vertical-align:top`;
     const tableHtml = rows ? `<table style="border-collapse:collapse;${font}">${rows.map((r) =>
       `<tr>${r.map((c) => `<td style="${cell}">${esc(c)}</td>`).join("")}</tr>`).join("")}</table>` : "";
-    const tablePlain = rows ? `${rows.map((r) => r.map((c) => c.replace(/\n/g, " ")).join("\t")).join("\n")}\n\n` : "";
-    const htmlText = `<html><body><!--StartFragment-->${tableHtml}${html(items)}${conclusion}<!--EndFragment--></body></html>`;
+    const lines = calcLines(runCalcs(p, rows));
+    const calcHtml = lines.map((t) => `<p style="${font};margin:0">${esc(t)}</p>`).join("");
+    const tablePlain = (rows ? `${rows.map((r) => r.map((c) => c.replace(/\n/g, " ")).join("\t")).join("\n")}\n\n` : "")
+      + (lines.length ? `${lines.join("\n")}\n\n` : "");
+    const htmlText = `<html><body><!--StartFragment-->${tableHtml}${calcHtml}${html(items)}${conclusion}<!--EndFragment--></body></html>`;
     const plainText = `${tablePlain}${plain(items)}Conclusion:\n`;
     try {
       await navigator.clipboard.write([new ClipboardItem({
@@ -910,7 +1041,7 @@
     } catch (e) {
       // Older browsers: copy a hidden rendered list the old way.
       const box = el("div", { contentEditable: "true", style: "position:fixed;left:-9999px;top:0" });
-      box.innerHTML = tableHtml + html(items) + conclusion;
+      box.innerHTML = tableHtml + calcHtml + html(items) + conclusion;
       document.body.append(box);
       const range = document.createRange();
       range.selectNodeContents(box);
@@ -936,7 +1067,7 @@
     blocks.forEach((b, i) => { if (b.fill && b.fill.some(Boolean)) fills[i] = b.fill.map((x) => x || ""); });
     run = {
       protocolId: p.id, title: variant ? `${titleOf(p)} · ${variant.name}` : titleOf(p),
-      blocks, fills, table: tableFor(p, variant),
+      blocks, fills, table: tableFor(p, variant), calcs: calcLines(runCalcs(p, tableFor(p, variant))),
       index: 0, startedAt: Date.now(), stepStart: 0, waitEnd: null, pausedLeft: null,
     };
     enterStep(0, Date.now());
@@ -1073,7 +1204,12 @@
         run = null; saveRun(); go("list", null);
       } }, "Stop") : null));
     root.append(el("h2", { className: "run-title" }, run.title));
-    if (run.table) root.append(el("details", { className: "run-table", open: true }, el("summary", {}, "Table"), tableView(run.table)));
+    if (run.table || run.calcs?.length) {
+      root.append(el("details", { className: "run-table", open: true },
+        el("summary", {}, run.table ? (run.calcs?.length ? "Table & calculations" : "Table") : "Calculations"),
+        run.table ? tableView(run.table) : null,
+        run.calcs?.length ? el("ul", { className: "run-calcs" }, run.calcs.map((t) => el("li", {}, t))) : null));
+    }
 
     if (!b) {
       const mins = Math.round((run.finishedAt - run.startedAt) / 60000);

@@ -880,3 +880,24 @@ form[data-kind="task"] .event-only, form[data-kind="event"] .task-only { display
 .run-table { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .run-table summary { font-size: 0.75rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); cursor: pointer; }
 .run-table .table-wrap { margin: 8px 0 0; }
+
+/* Table card tabs + calculations */
+.card-tabs { display: inline-flex; padding: 2px; border-radius: 9px; background: var(--bg); }
+.card-tab { padding: 4px 10px; border: 0; border-radius: 7px; background: none; color: var(--muted); font-size: 0.78rem; font-weight: 700; }
+.card-tab.on { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
+.calc-list { list-style: none; margin: 4px 0 10px; padding: 0; display: grid; gap: 10px; }
+.calc-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) 64px 30px; gap: 6px; align-items: center; }
+.calc-row input {
+  min-width: 0; padding: 8px 9px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--bg); color: var(--text); font: inherit; font-size: 0.9rem;
+}
+.calc-row input:focus { outline: none; border-color: var(--accent); }
+.calc-name { font-weight: 600; }
+.calc-out { grid-column: 1 / -1; min-height: 1.2em; padding-left: 2px; font-weight: 700; color: var(--done); }
+.calc-out.bad { font-weight: 500; font-size: 0.82rem; color: var(--danger); }
+.calc-box .hint { margin: 8px 0 0; }
+.run-calcs { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 2px; font-size: 0.92rem; font-weight: 600; }
+@media (max-width: 480px) {
+  .calc-row { grid-template-columns: minmax(0, 1fr) 64px 30px; }
+  .calc-name { grid-column: 1 / -1; }
+}
