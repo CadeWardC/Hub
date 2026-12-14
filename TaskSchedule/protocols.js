@@ -618,6 +618,12 @@
           const target = lastExpr && box.contains(lastExpr) ? lastExpr : box.querySelector(".calc-row:last-child .calc-expr");
           insertAtCursor(target, "___");
         } }, "+ Blank") : null,
+        calcs.length ? el("label", { className: "calc-opt" },
+          el("input", { type: "checkbox", checked: p.calcsInCopy !== false, onchange: (e) => {
+            if (e.target.checked) delete p.calcsInCopy; else p.calcsInCopy = false;
+            saveNow(p);
+          } }),
+          "List the results in the copy") : null,
         el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it. A blank (___) is a number you're asked for each time you copy or run; a formula that is only ___ makes a number you can use by name in several calculations. Put {Name} in a step to show a result there."));
       refresh();
     };
@@ -1079,7 +1085,8 @@
     const cell = `${font};border:1pt solid #a3a3a3;padding:4pt;vertical-align:top`;
     const tableHtml = rows ? `<table style="border-collapse:collapse;${font}">${rows.map((r) =>
       `<tr>${r.map((c) => `<td style="${cell}">${esc(c)}</td>`).join("")}</tr>`).join("")}</table>` : "";
-    const lines = calcLines(results);
+    // The list can be switched off; {Name} in the steps still shows results.
+    const lines = p.calcsInCopy === false ? [] : calcLines(results);
     const calcHtml = lines.map((t) => `<p style="${font};margin:0">${esc(t)}</p>`).join("");
     const tablePlain = (rows ? `${rows.map((r) => r.map((c) => c.replace(/\n/g, " ")).join("\t")).join("\n")}\n\n` : "")
       + (lines.length ? `${lines.join("\n")}\n\n` : "");
