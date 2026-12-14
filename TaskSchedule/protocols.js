@@ -351,6 +351,7 @@
   function renderEditor() {
     const root = $("protoEditor");
     root.replaceChildren();
+    hideSuggest();
     const p = current();
     if (!p) { screen = "list"; return; }
 
@@ -476,6 +477,16 @@
       ws();
       if (src[i] === "(") { i++; const v = sum(); close(); return v; }
       if (src[i] === "-") { i++; return -power(); }
+      if (src[i] === "{") { // {Name}, as in the steps
+        const end = src.indexOf("}", i);
+        if (end < 0) fail("Missing }");
+        const n = src.slice(i + 1, end).trim().toLowerCase();
+        i = end + 1;
+        if (!Object.hasOwn(vars, n)) fail(`Don't know “${n}”`);
+        if (vars[n] === ASK) ask();
+        if (vars[n] == null) fail(`“${n}” has no result`);
+        return vars[n];
+      }
       const gap = /^_{3,}/.exec(src.slice(i));
       if (gap) { i += gap[0].length; const v = blanks?.[gapNo++]; if (!Number.isFinite(v)) ask(); return v; }
       const num = /^(\d+\.?\d*|\.\d+)/.exec(src.slice(i));
@@ -548,6 +559,72 @@
       return r && r.text ? r.text : all;
     });
   }
+  // ---- name suggestions ----
+  // Typing { in a step or a formula lists the calculation names; picking one
+  // writes {Name}. A formula is only offered the calculations above it.
+  const suggest = el("div", { className: "name-suggest", hidden: true, role: "listbox" });
+  document.body.append(suggest);
+  let suggestFor = null, suggestAt = 0;
+  const hideSuggest = () => { suggest.hidden = true; suggestFor = null; };
+  function pickSuggest(name) {
+    const field = suggestFor;
+    if (!field) return;
+    const caret = field.selectionStart ?? field.value.length;
+    const open = field.value.lastIndexOf("{", caret - 1);
+    const token = `{${name}}`;
+    field.value = field.value.slice(0, open) + token + field.value.slice(caret).replace(/^\}/, "");
+    hideSuggest();
+    field.focus();
+    field.setSelectionRange(open + token.length, open + token.length);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+  function showSuggest(field) {
+    const p = current();
+    const typed = /\{([^{}]*)$/.exec(field.value.slice(0, field.selectionStart ?? field.value.length));
+    if (!p || !typed) { hideSuggest(); return; }
+    let calcs = p.calcs || [];
+    const row = field.closest(".calc-row");
+    if (row) calcs = calcs.slice(0, [...row.parentNode.children].indexOf(row));
+    const q = typed[1].trim().toLowerCase();
+    const names = [...new Set(calcs.map((c) => (c.name || "").trim()).filter(Boolean))]
+      .filter((n) => n.toLowerCase().includes(q))
+      .sort((a, b) => b.toLowerCase().startsWith(q) - a.toLowerCase().startsWith(q));
+    if (!names.length) { hideSuggest(); return; }
+    suggestFor = field;
+    suggestAt = 0;
+    suggest.replaceChildren(...names.map((n, k) => el("button", {
+      type: "button", role: "option", className: `name-option${k ? "" : " on"}`,
+      onmousedown: (e) => e.preventDefault(), // keep the field focused
+      onclick: () => pickSuggest(n),
+    }, n)));
+    suggest.hidden = false;
+    placeSuggest();
+  }
+  function placeSuggest() {
+    if (!suggestFor) return;
+    const box = suggestFor.getBoundingClientRect();
+    suggest.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - 228))}px`;
+    suggest.style.top = `${box.bottom + 4}px`;
+  }
+  const SUGGEST_FIELDS = ".block-text, .wait-word, .calc-expr";
+  const editorRoot = $("protoEditor");
+  editorRoot.addEventListener("input", (e) => { if (e.target.matches(SUGGEST_FIELDS)) showSuggest(e.target); });
+  editorRoot.addEventListener("click", (e) => { if (e.target.matches(SUGGEST_FIELDS)) showSuggest(e.target); });
+  editorRoot.addEventListener("focusout", () => setTimeout(() => { if (document.activeElement !== suggestFor) hideSuggest(); }, 150));
+  editorRoot.addEventListener("keydown", (e) => {
+    if (suggest.hidden || e.target !== suggestFor) return;
+    const options = [...suggest.children];
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      suggestAt = (suggestAt + (e.key === "ArrowDown" ? 1 : options.length - 1)) % options.length;
+      options.forEach((o, k) => o.classList.toggle("on", k === suggestAt));
+    } else if (e.key === "Enter" || e.key === "Tab") pickSuggest(options[suggestAt].textContent);
+    else if (e.key === "Escape") hideSuggest();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+  window.addEventListener("scroll", placeSuggest, { passive: true });
+
   // Asks for the formulas' blanks (if there are any), then hands back `fills`.
   function askCalcs(p, title, onDone) {
     const asks = (p.calcs || []).flatMap((c, k) => Array.from({ length: blankCount(c.expr) }, (_, j) => ({ c, k, j })));
@@ -624,7 +701,7 @@
             saveNow(p);
           } }),
           "List the results in the copy") : null,
-        el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it. A blank (___) is a number you're asked for each time you copy or run; a formula that is only ___ makes a number you can use by name in several calculations. Put {Name} in a step to show a result there."));
+        el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it. A blank (___) is a number you're asked for each time you copy or run; a formula that is only ___ makes a number you can use by name in several calculations. Put {Name} in a step to show a result there: type { and pick the name (it works in formulas too)."));
       refresh();
     };
     paint();
