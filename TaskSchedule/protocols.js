@@ -511,6 +511,7 @@
       const col = [...cell[1]].reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 96, 0) - 1;
       const text = table?.[cell[2] - 1]?.[col];
       if (text == null) fail(`No cell ${ref}`);
+      if (/_{3,}/.test(text)) ask();
       const n = /-?(\d+\.?\d*|\.\d+)/.exec(text.replace(/,/g, ""));
       if (!n) fail(`${ref} has no number`);
       return parseFloat(n[0]);
@@ -566,21 +567,31 @@
   document.body.append(suggest);
   let suggestFor = null, suggestAt = 0;
   const hideSuggest = () => { suggest.hidden = true; suggestFor = null; };
+  // A field is an input/textarea, or an editable table cell (caret in a text node).
+  function caretOf(field) {
+    if ("value" in field) return { text: field.value, at: field.selectionStart ?? field.value.length };
+    const sel = getSelection();
+    const node = sel.anchorNode;
+    if (!node || node.nodeType !== 3 || !field.contains(node)) return null;
+    return { text: node.data, at: sel.anchorOffset, node };
+  }
   function pickSuggest(name) {
     const field = suggestFor;
-    if (!field) return;
-    const caret = field.selectionStart ?? field.value.length;
-    const open = field.value.lastIndexOf("{", caret - 1);
+    const caret = field && caretOf(field);
+    if (!caret) { hideSuggest(); return; }
+    const open = caret.text.lastIndexOf("{", caret.at - 1);
     const token = `{${name}}`;
-    field.value = field.value.slice(0, open) + token + field.value.slice(caret).replace(/^\}/, "");
+    const text = caret.text.slice(0, open) + token + caret.text.slice(caret.at).replace(/^\}/, "");
     hideSuggest();
     field.focus();
-    field.setSelectionRange(open + token.length, open + token.length);
+    if (caret.node) { caret.node.data = text; getSelection().collapse(caret.node, open + token.length); }
+    else { field.value = text; field.setSelectionRange(open + token.length, open + token.length); }
     field.dispatchEvent(new Event("input", { bubbles: true }));
   }
   function showSuggest(field) {
     const p = current();
-    const typed = /\{([^{}]*)$/.exec(field.value.slice(0, field.selectionStart ?? field.value.length));
+    const caret = caretOf(field);
+    const typed = caret && /\{([^{}]*)$/.exec(caret.text.slice(0, caret.at));
     if (!p || !typed) { hideSuggest(); return; }
     let calcs = p.calcs || [];
     const row = field.closest(".calc-row");
@@ -606,7 +617,7 @@
     suggest.style.left = `${Math.max(8, Math.min(box.left, window.innerWidth - 228))}px`;
     suggest.style.top = `${box.bottom + 4}px`;
   }
-  const SUGGEST_FIELDS = ".block-text, .wait-word, .calc-expr";
+  const SUGGEST_FIELDS = ".block-text, .wait-word, .calc-expr, .note-table [contenteditable]";
   const editorRoot = $("protoEditor");
   editorRoot.addEventListener("input", (e) => { if (e.target.matches(SUGGEST_FIELDS)) showSuggest(e.target); });
   editorRoot.addEventListener("click", (e) => { if (e.target.matches(SUGGEST_FIELDS)) showSuggest(e.target); });
@@ -625,32 +636,63 @@
   }, true);
   window.addEventListener("scroll", placeSuggest, { passive: true });
 
-  // Asks for the formulas' blanks (if there are any), then hands back `fills`.
-  function askCalcs(p, title, onDone) {
-    const asks = (p.calcs || []).flatMap((c, k) => Array.from({ length: blankCount(c.expr) }, (_, j) => ({ c, k, j })));
+  // ---- blanks asked for on Copy and Run ----
+  // Table cells and formulas can hold blanks (___). `fills` maps a calc id to
+  // its blanks' numbers, and "#table" to { "row-col": [texts] } for the cells.
+  function fillTable(rows, cellFills) {
+    if (!rows || !cellFills) return rows;
+    return rows.map((row, r) => row.map((text, c) => {
+      let k = 0;
+      return text.replace(BLANK, (gap) => cellFills[`${r}-${c}`]?.[k++] || gap);
+    }));
+  }
+  // The table with its blanks filled and {Name}s shown, plus every result.
+  function workOut(p, variant, fills) {
+    const filled = fillTable(tableFor(p, variant), fills?.["#table"]);
+    const results = runCalcs(p, filled, fills);
+    return { results, table: filled && filled.map((row) => row.map((text) => withCalcs(text, results))) };
+  }
+  // Asks for the blanks (if there are any), then hands back `fills`.
+  function askBlanks(p, variant, title, onDone) {
+    const rows = tableFor(p, variant) || [];
+    const cellName = (r, c) => {
+      const parts = [c > 0 && rows[r][0], r > 0 && rows[0][c]].filter((t) => t && !/_{3,}/.test(t));
+      return parts.length ? parts.join(" · ").replace(/\n/g, " ") : `Cell ${String.fromCharCode(65 + (c % 26))}${r + 1}`;
+    };
+    const asks = [
+      ...rows.flatMap((row, r) => row.flatMap((text, c) => Array.from({ length: blankCount(text) }, (_, j) => ({
+        key: `${r}-${c}`, j, name: cellName(r, c), detail: /^_{3,}$/.test(text.trim()) ? "" : text.replace(/\n/g, " "), total: blankCount(text),
+      })))),
+      ...(p.calcs || []).flatMap((c, k) => Array.from({ length: blankCount(c.expr) }, (_, j) => ({
+        calc: c, j, name: (c.name || "").trim() || `Calculation ${k + 1}`, detail: /^_{3,}$/.test(c.expr.trim()) ? "" : c.expr.trim(),
+        total: blankCount(c.expr), unit: /^_{3,}$/.test(c.expr.trim()) ? c.unit : "",
+      }))),
+    ];
     if (!asks.length) { onDone(null); return; }
     const done = () => {
-      const fills = {};
-      asks.forEach((a, n) => { (fills[a.c.id] = fills[a.c.id] || [])[a.j] = parseFloat(inputs[n].value.replace(",", ".")); });
+      const fills = { "#table": {} };
+      asks.forEach((a, n) => {
+        const typed = inputs[n].value.trim();
+        if (a.calc) (fills[a.calc.id] = fills[a.calc.id] || [])[a.j] = parseFloat(typed.replace(",", "."));
+        else (fills["#table"][a.key] = fills["#table"][a.key] || [])[a.j] = typed;
+      });
       runDialog.close();
       onDone(fills);
     };
     const inputs = asks.map((a, n) => el("input", {
-      className: "calc-ask-input", inputMode: "decimal", autocomplete: "off", placeholder: "Number", enterKeyHint: n < asks.length - 1 ? "next" : "done",
+      className: "calc-ask-input", ...(a.calc ? { inputMode: "decimal" } : {}), autocomplete: "off",
+      placeholder: a.calc ? "Number" : "Value", enterKeyHint: n < asks.length - 1 ? "next" : "done",
       onkeydown: (e) => { if (e.key !== "Enter") return; e.preventDefault(); if (n < asks.length - 1) inputs[n + 1].focus(); else done(); },
     }));
     $("runTitle").textContent = title;
-    $("runHint").textContent = "Type this time's numbers. The calculations are worked out with them.";
-    $("runList").replaceChildren(...asks.map((a, n) => {
-      const total = blankCount(a.c.expr);
-      const bare = /^_{3,}$/.test(a.c.expr.trim());
-      return el("label", { className: "calc-ask" },
-        el("span", {},
-          el("strong", {}, (a.c.name || "").trim() || `Calculation ${a.k + 1}`),
-          bare ? null : el("small", {}, ` ${a.c.expr.trim()}${total > 1 ? ` · blank ${a.j + 1}` : ""}`)),
-        inputs[n],
-        a.c.unit && bare ? el("span", { className: "calc-ask-unit" }, a.c.unit) : null);
-    }), el("button", { type: "button", className: "primary-btn", onclick: done }, "Continue"));
+    $("runHint").textContent = "Fill in this time's values. The table and calculations are worked out with them.";
+    $("runList").replaceChildren(...asks.map((a, n) => el("label", { className: "calc-ask" },
+      el("span", {},
+        el("strong", {}, a.name),
+        a.detail ? el("small", {}, ` ${a.detail}${a.total > 1 ? ` · blank ${a.j + 1}` : ""}`) : null),
+      inputs[n],
+      a.unit ? el("span", { className: "calc-ask-unit" }, a.unit) : null)),
+      el("button", { type: "button", className: "primary-btn", onclick: done }, "Continue"));
     runDialog.showModal();
     inputs[0].focus();
   }
@@ -743,6 +785,7 @@
           tabBtn("", "Default"), vs.map((v) => tabBtn(v.id, v.name))) : null,
         ...(cardTab === "calc" ? [calcEditor(p, shown)] : [
         shown ? tableView(shown, own ? () => saveSoon(p) : null) : null,
+        own ? el("p", { className: "hint" }, "Tap a cell to edit it. A cell can hold {Name} to show a calculation's result, and ___ for a value you're asked for each time you copy or run.") : null,
         shown && !own ? el("p", { className: "hint" }, `Showing the Default table. Paste below to give “${tab.name}” its own.`) : null,
         el("textarea", {
           className: "table-paste", rows: 1, "aria-label": "Paste a table",
@@ -1112,7 +1155,7 @@
   $("runCancel").addEventListener("click", () => runDialog.close());
   function startRun(p) {
     choosePreset(p, `Run “${titleOf(p)}”`, "Pick a preset: its steps run and its blanks are filled in.",
-      "blanks filled in", "fill blanks as you go", (v) => askCalcs(p, `Run “${titleOf(p)}”`, (calcFills) => beginRun(p, v, calcFills)));
+      "blanks filled in", "fill blanks as you go", (v) => askBlanks(p, v, `Run “${titleOf(p)}”`, (calcFills) => beginRun(p, v, calcFills)));
   }
   function choosePreset(p, title, hint, withText, withoutText, onPick) {
     const vs = p.variants || [];
@@ -1134,7 +1177,7 @@
   // 11pt, OneNote's default, with a plain-text copy alongside for other apps.
   function startCopy(p) {
     choosePreset(p, `Copy “${titleOf(p)}”`, "Pick a preset: its steps are copied with its blanks filled in.",
-      "blanks filled in", "blanks left as ___", (v) => askCalcs(p, `Copy “${titleOf(p)}”`, (calcFills) => copyProtocol(p, v ? v.name : null, calcFills)));
+      "blanks filled in", "blanks left as ___", (v) => askBlanks(p, v, `Copy “${titleOf(p)}”`, (calcFills) => copyProtocol(p, v ? v.name : null, calcFills)));
   }
   function bulletTree(p, variantName, results, seen = new Set()) {
     if (!p || seen.has(p.id)) return [];
@@ -1149,8 +1192,7 @@
     });
   }
   async function copyProtocol(p, variantName, calcFills) {
-    const rows = tableFor(p, findVariant(p, variantName));
-    const results = runCalcs(p, rows, calcFills);
+    const { results, table: rows } = workOut(p, findVariant(p, variantName), calcFills);
     const items = bulletTree(p, variantName, results);
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
     const font = "font-family:Calibri,sans-serif;font-size:11pt";
@@ -1194,7 +1236,7 @@
 
   function beginRun(p, variant, calcFills) {
     const blocks = flatten(p, [], new Set(), variant ? variant.name : null);
-    const results = runCalcs(p, tableFor(p, variant), calcFills);
+    const { results, table } = workOut(p, variant, calcFills);
     blocks.forEach((b) => { b.text = withCalcs(b.text, results); });
     if (!blocks.length) return;
     if (run && run.blocks[run.index] && !confirm(`Stop “${run.title}” and start “${titleOf(p)}”?`)) return;
@@ -1205,7 +1247,7 @@
     blocks.forEach((b, i) => { if (b.fill && b.fill.some(Boolean)) fills[i] = b.fill.map((x) => x || ""); });
     run = {
       protocolId: p.id, title: variant ? `${titleOf(p)} · ${variant.name}` : titleOf(p),
-      blocks, fills, table: tableFor(p, variant), calcs: calcLines(results),
+      blocks, fills, table, calcs: calcLines(results),
       index: 0, startedAt: Date.now(), stepStart: 0, waitEnd: null, pausedLeft: null,
     };
     enterStep(0, Date.now());
