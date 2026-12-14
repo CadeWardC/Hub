@@ -460,22 +460,29 @@
     round: (x, d = 0) => Math.round(x * 10 ** d) / 10 ** d,
     sqrt: Math.sqrt, abs: Math.abs, min: Math.min, max: Math.max, ceil: Math.ceil, floor: Math.floor,
   };
-  function calcEval(expr, vars, table) {
+  // A formula can hold blanks (___): numbers asked for each time the protocol
+  // is copied or run. Until they're given, it (and anything using it) waits.
+  const ASK = Symbol("ask");
+  const blankCount = (expr) => ((expr || "").match(BLANK) || []).length;
+  function calcEval(expr, vars, table, blanks) {
     const src = expr.replace(/[×✕]/g, "*").replace(/÷/g, "/").replace(/[−–]/g, "-");
     const names = Object.keys(vars).sort((a, b) => b.length - a.length);
-    let i = 0;
+    let i = 0, gapNo = 0;
     const ws = () => { while (/\s/.test(src[i] || "")) i++; };
     const fail = (msg) => { throw new Error(msg); };
+    const ask = () => { throw Object.assign(new Error("ask"), { ask: true }); };
     const close = () => { ws(); if (src[i++] !== ")") fail("Missing )"); };
     const primary = () => {
       ws();
       if (src[i] === "(") { i++; const v = sum(); close(); return v; }
       if (src[i] === "-") { i++; return -power(); }
+      const gap = /^_{3,}/.exec(src.slice(i));
+      if (gap) { i += gap[0].length; const v = blanks?.[gapNo++]; if (!Number.isFinite(v)) ask(); return v; }
       const num = /^(\d+\.?\d*|\.\d+)/.exec(src.slice(i));
       if (num) { i += num[0].length; return parseFloat(num[0]); }
       const rest = src.slice(i).toLowerCase();
       const name = names.find((n) => rest.startsWith(n) && !/[a-z0-9_]/.test(rest[n.length] || ""));
-      if (name) { i += name.length; if (vars[name] == null) fail(`“${name}” has no result`); return vars[name]; }
+      if (name) { i += name.length; if (vars[name] === ASK) ask(); if (vars[name] == null) fail(`“${name}” has no result`); return vars[name]; }
       const word = (/^[a-z_][a-z0-9_]*/.exec(rest) || [""])[0];
       if (!word) fail(i < src.length ? `Unexpected “${src[i]}”` : "Not finished");
       i += word.length;
@@ -514,33 +521,73 @@
     if (!Number.isFinite(v)) fail("Not a number");
     return v;
   }
-  // Every calculation's result, in order: [{ name, text }] or { error }.
-  function runCalcs(p, table) {
+  // Every calculation's result, in order: [{ name, text }], { error } or
+  // { ask } (waiting for a blank). `fills` maps a calc id to its blanks' numbers.
+  function runCalcs(p, table, fills) {
     const vars = {};
     return (p.calcs || []).map((c, k) => {
       const name = (c.name || "").trim() || `Calculation ${k + 1}`;
       const key = (c.name || "").trim().toLowerCase();
       if (!(c.expr || "").trim()) { if (key) vars[key] = null; return { name, text: "" }; }
       try {
-        const value = calcEval(c.expr, vars, table);
+        const value = calcEval(c.expr, vars, table, fills?.[c.id]);
         if (key) vars[key] = value;
         return { name, value, text: `${+value.toPrecision(6)}${c.unit ? ` ${c.unit.trim()}` : ""}` };
       } catch (e) {
-        if (key) vars[key] = null;
-        return { name, error: e.message, text: "" };
+        if (key) vars[key] = e.ask ? ASK : null;
+        return e.ask ? { name, ask: true, text: "" } : { name, error: e.message, text: "" };
       }
     });
   }
   const calcLines = (list) => (list || []).filter((c) => c.text).map((c) => `${c.name} = ${c.text}`);
+  // Step text can show a result: "Add {Total} of buffer" -> "Add 30 µL of buffer".
+  function withCalcs(text, results) {
+    if (!results || !text) return text;
+    return text.replace(/\{([^{}]+)\}/g, (all, name) => {
+      const r = results.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
+      return r && r.text ? r.text : all;
+    });
+  }
+  // Asks for the formulas' blanks (if there are any), then hands back `fills`.
+  function askCalcs(p, title, onDone) {
+    const asks = (p.calcs || []).flatMap((c, k) => Array.from({ length: blankCount(c.expr) }, (_, j) => ({ c, k, j })));
+    if (!asks.length) { onDone(null); return; }
+    const done = () => {
+      const fills = {};
+      asks.forEach((a, n) => { (fills[a.c.id] = fills[a.c.id] || [])[a.j] = parseFloat(inputs[n].value.replace(",", ".")); });
+      runDialog.close();
+      onDone(fills);
+    };
+    const inputs = asks.map((a, n) => el("input", {
+      className: "calc-ask-input", inputMode: "decimal", autocomplete: "off", placeholder: "Number", enterKeyHint: n < asks.length - 1 ? "next" : "done",
+      onkeydown: (e) => { if (e.key !== "Enter") return; e.preventDefault(); if (n < asks.length - 1) inputs[n + 1].focus(); else done(); },
+    }));
+    $("runTitle").textContent = title;
+    $("runHint").textContent = "Type this time's numbers. The calculations are worked out with them.";
+    $("runList").replaceChildren(...asks.map((a, n) => {
+      const total = blankCount(a.c.expr);
+      const bare = /^_{3,}$/.test(a.c.expr.trim());
+      return el("label", { className: "calc-ask" },
+        el("span", {},
+          el("strong", {}, (a.c.name || "").trim() || `Calculation ${a.k + 1}`),
+          bare ? null : el("small", {}, ` ${a.c.expr.trim()}${total > 1 ? ` · blank ${a.j + 1}` : ""}`)),
+        inputs[n],
+        a.c.unit && bare ? el("span", { className: "calc-ask-unit" }, a.c.unit) : null);
+    }), el("button", { type: "button", className: "primary-btn", onclick: done }, "Continue"));
+    runDialog.showModal();
+    inputs[0].focus();
+  }
 
   function calcEditor(p, table) {
     const box = el("div", { className: "calc-box" });
     const paint = () => {
       const calcs = p.calcs || [];
       const outs = [];
+      let lastExpr = null;
       const refresh = () => runCalcs(p, table).forEach((r, k) => {
-        outs[k].textContent = r.error || (r.text ? `= ${r.text}` : "");
+        outs[k].textContent = r.error || (r.ask ? "Asked for when you copy or run" : r.text ? `= ${r.text}` : "");
         outs[k].classList.toggle("bad", !!r.error);
+        outs[k].classList.toggle("ask", !!r.ask);
       });
       const field = (c, key, props) => el("input", {
         ...props, value: c[key] || "", autocomplete: "off", autocapitalize: "off", spellcheck: false,
@@ -551,7 +598,7 @@
           outs[k] = el("output", { className: "calc-out" });
           return el("li", { className: "calc-row" },
             field(c, "name", { className: "calc-name", placeholder: `Name ${k + 1}`, maxLength: 40, "aria-label": "Name" }),
-            field(c, "expr", { className: "calc-expr", placeholder: k ? "e.g. B2 * 3 or a name above" : "e.g. B2 * 3", "aria-label": "Formula" }),
+            field(c, "expr", { className: "calc-expr", placeholder: k ? "e.g. B2 * 3 or a name above" : "e.g. B2 * ___", "aria-label": "Formula", onfocus: (e) => { lastExpr = e.target; } }),
             field(c, "unit", { className: "calc-unit", placeholder: "unit", maxLength: 12, "aria-label": "Unit" }),
             el("button", { type: "button", className: "mini danger", "aria-label": "Delete calculation", onclick: () => {
               p.calcs = calcs.filter((x) => x !== c);
@@ -567,7 +614,11 @@
           paint();
           box.querySelector(".calc-row:last-child .calc-name").focus();
         } }, "+ Calculation"),
-        el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it."));
+        calcs.length ? el("button", { type: "button", className: "add-blank", title: "A number you're asked for each time", onclick: () => {
+          const target = lastExpr && box.contains(lastExpr) ? lastExpr : box.querySelector(".calc-row:last-child .calc-expr");
+          insertAtCursor(target, "___");
+        } }, "+ Blank") : null,
+        el("p", { className: "hint" }, "Give each one a name and a formula: numbers, + − × ÷ ^ ( ), table cells like B2 (column B, row 2) and the names of calculations above it. A blank (___) is a number you're asked for each time you copy or run; a formula that is only ___ makes a number you can use by name in several calculations. Put {Name} in a step to show a result there."));
       refresh();
     };
     paint();
@@ -978,7 +1029,7 @@
   $("runCancel").addEventListener("click", () => runDialog.close());
   function startRun(p) {
     choosePreset(p, `Run “${titleOf(p)}”`, "Pick a preset: its steps run and its blanks are filled in.",
-      "blanks filled in", "fill blanks as you go", (v) => beginRun(p, v));
+      "blanks filled in", "fill blanks as you go", (v) => askCalcs(p, `Run “${titleOf(p)}”`, (calcFills) => beginRun(p, v, calcFills)));
   }
   function choosePreset(p, title, hint, withText, withoutText, onPick) {
     const vs = p.variants || [];
@@ -1000,23 +1051,24 @@
   // 11pt, OneNote's default, with a plain-text copy alongside for other apps.
   function startCopy(p) {
     choosePreset(p, `Copy “${titleOf(p)}”`, "Pick a preset: its steps are copied with its blanks filled in.",
-      "blanks filled in", "blanks left as ___", (v) => copyProtocol(p, v ? v.name : null));
+      "blanks filled in", "blanks left as ___", (v) => askCalcs(p, `Copy “${titleOf(p)}”`, (calcFills) => copyProtocol(p, v ? v.name : null, calcFills)));
   }
-  function bulletTree(p, variantName, seen = new Set()) {
+  function bulletTree(p, variantName, results, seen = new Set()) {
     if (!p || seen.has(p.id)) return [];
     const inside = new Set(seen).add(p.id);
     const v = findVariant(p, variantName);
     return p.blocks.flatMap((b) => {
       if (v && (b.skip || []).includes(v.id)) return [];
-      if (b.type === "wait") return [{ text: waitSentence(b) }];
-      if (b.type === "action") return [{ text: fillText(b.text, v && b.values?.[v.id]) }];
+      if (b.type === "wait") return [{ text: withCalcs(waitSentence(b), results) }];
+      if (b.type === "action") return [{ text: withCalcs(fillText(b.text, v && b.values?.[v.id]), results) }];
       const sub = byId(b.protocolId);
-      return sub ? [{ text: titleOf(sub), children: bulletTree(sub, variantName, inside) }] : [];
+      return sub ? [{ text: titleOf(sub), children: bulletTree(sub, variantName, results, inside) }] : [];
     });
   }
-  async function copyProtocol(p, variantName) {
-    const items = bulletTree(p, variantName);
+  async function copyProtocol(p, variantName, calcFills) {
     const rows = tableFor(p, findVariant(p, variantName));
+    const results = runCalcs(p, rows, calcFills);
+    const items = bulletTree(p, variantName, results);
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
     const font = "font-family:Calibri,sans-serif;font-size:11pt";
     const html = (list) => `<ul style="${font};margin-top:0;margin-bottom:0">${list.map((it) =>
@@ -1027,7 +1079,7 @@
     const cell = `${font};border:1pt solid #a3a3a3;padding:4pt;vertical-align:top`;
     const tableHtml = rows ? `<table style="border-collapse:collapse;${font}">${rows.map((r) =>
       `<tr>${r.map((c) => `<td style="${cell}">${esc(c)}</td>`).join("")}</tr>`).join("")}</table>` : "";
-    const lines = calcLines(runCalcs(p, rows));
+    const lines = calcLines(results);
     const calcHtml = lines.map((t) => `<p style="${font};margin:0">${esc(t)}</p>`).join("");
     const tablePlain = (rows ? `${rows.map((r) => r.map((c) => c.replace(/\n/g, " ")).join("\t")).join("\n")}\n\n` : "")
       + (lines.length ? `${lines.join("\n")}\n\n` : "");
@@ -1056,8 +1108,10 @@
     window.TS.showToast(`Copied ${titleOf(p)}${variantName ? ` · ${variantName}` : ""} as bullet points`);
   }
 
-  function beginRun(p, variant) {
+  function beginRun(p, variant, calcFills) {
     const blocks = flatten(p, [], new Set(), variant ? variant.name : null);
+    const results = runCalcs(p, tableFor(p, variant), calcFills);
+    blocks.forEach((b) => { b.text = withCalcs(b.text, results); });
     if (!blocks.length) return;
     if (run && run.blocks[run.index] && !confirm(`Stop “${run.title}” and start “${titleOf(p)}”?`)) return;
     unlockAudio();
@@ -1067,7 +1121,7 @@
     blocks.forEach((b, i) => { if (b.fill && b.fill.some(Boolean)) fills[i] = b.fill.map((x) => x || ""); });
     run = {
       protocolId: p.id, title: variant ? `${titleOf(p)} · ${variant.name}` : titleOf(p),
-      blocks, fills, table: tableFor(p, variant), calcs: calcLines(runCalcs(p, tableFor(p, variant))),
+      blocks, fills, table: tableFor(p, variant), calcs: calcLines(results),
       index: 0, startedAt: Date.now(), stepStart: 0, waitEnd: null, pausedLeft: null,
     };
     enterStep(0, Date.now());
