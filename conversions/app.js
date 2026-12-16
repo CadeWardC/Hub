@@ -2,8 +2,10 @@
    Conversions — local file converter (no uploads, no storage)
    Audio/video → MP3 (lamejs), WAV (Web Audio), Opus/M4A/WebM/MP4
    (MediaRecorder), animated GIF (gifenc), PNG frame grab
-   Images      → JPEG/PNG/WebP (canvas), BMP, GIF, ICO, PDF
-   CSV/TSV/JSON → JSON or CSV
+   Images      → JPEG/PNG/WebP (canvas), BMP, GIF, ICO, TIFF, PDF, DjVu
+   PDF         → DjVu (djvu.js), PNG/JPEG pages, text (pages read
+                 with pdf.js, loaded the first time a PDF is converted)
+   CSV/TSV/JSON → JSON, CSV, TSV or YAML
    TXT/Markdown → PDF
    Any finished batch → ZIP download
    ============================================================ */
@@ -21,7 +23,7 @@
     let convertBtn, clearBtn, zipBtn, dropView, queueView, dropzone, addMore,
         fileList, queueSummary, fileInput, toast, settingsBar, audioFormatSel,
         videoFormatSel, mp3BitrateSel, imageFormatSel, dataFormatSel,
-        qualityField, qualityInput, qualityValue;
+        pdfFormatSel, pdfDpiSel, qualityField, qualityInput, qualityValue;
 
     document.addEventListener('DOMContentLoaded', init);
 
@@ -43,6 +45,8 @@
         mp3BitrateSel = document.getElementById('mp3-bitrate');
         imageFormatSel = document.getElementById('image-format');
         dataFormatSel = document.getElementById('data-format');
+        pdfFormatSel = document.getElementById('pdf-format');
+        pdfDpiSel = document.getElementById('pdf-dpi');
         qualityField = document.getElementById('quality-field');
         qualityInput = document.getElementById('image-quality');
         qualityValue = document.getElementById('quality-value');
@@ -58,6 +62,13 @@
             disableOption(videoFormatSel, 'gif');
             disableOption(imageFormatSel, 'gif');
             showToast('GIF encoder failed to load — GIF output disabled.', true);
+        }
+
+        if (typeof DjVuWriter === 'undefined') {
+            disableOption(imageFormatSel, 'djvu');
+            disableOption(pdfFormatSel, 'djvu');
+            pdfFormatSel.value = 'png';
+            showToast('DjVu encoder failed to load — DjVu output disabled.', true);
         }
 
         // MediaRecorder formats depend on browser support
@@ -135,6 +146,15 @@
             resetDone('data');
             refreshSummary();
         });
+        pdfFormatSel.addEventListener('change', () => {
+            syncSettingVisibility();
+            resetDone('pdf');
+            refreshSummary();
+        });
+        pdfDpiSel.addEventListener('change', () => {
+            resetDone('pdf');
+            refreshSummary();
+        });
         qualityInput.addEventListener('input', () => { qualityValue.textContent = qualityInput.value; });
         qualityInput.addEventListener('change', () => { resetDone('image'); refreshSummary(); });
 
@@ -166,6 +186,7 @@
     function categoryOf(file) {
         const type = (file.type || '').toLowerCase();
         const ext = (file.name.split('.').pop() || '').toLowerCase();
+        if (type === 'application/pdf' || ext === 'pdf') return 'pdf';
         if (type.startsWith('image/') || IMAGE_EXTS.includes(ext)) {
             // A .gif is an image; an .svg/.ico are images too
             return 'image';
@@ -184,8 +205,15 @@
             case 'image': return imageLabel(imageFormatSel.value);
             case 'data': return dataFormatSel.value.toUpperCase();
             case 'text': return 'PDF';
+            case 'pdf': return pdfLabel(pdfFormatSel.value);
         }
         return '?';
+    }
+
+    function pdfLabel(fmt) {
+        if (fmt === 'txt') return 'Text';
+        const name = fmt === 'djvu' ? 'DjVu' : fmt.toUpperCase() + ' pages';
+        return name + ' \u00B7 ' + pdfDpiSel.value + ' dpi';
     }
 
     function audioLabel(fmt) {
@@ -202,13 +230,14 @@
     }
 
     function imageLabel(fmt) {
-        const base = fmt === 'ico' ? 'ICO' : fmt.toUpperCase();
+        const base = fmt === 'djvu' ? 'DjVu' : fmt.toUpperCase();
         return (fmt === 'jpeg' || fmt === 'webp') ? base + ' \u00B7 ' + qualityInput.value + '%' : base;
     }
 
     function syncSettingVisibility() {
         mp3BitrateSel.hidden = audioFormatSel.value !== 'mp3';
         qualityField.classList.toggle('is-visible', imageFormatSel.value === 'jpeg' || imageFormatSel.value === 'webp');
+        pdfDpiSel.hidden = pdfFormatSel.value === 'txt';
     }
 
     // ---------- Adding files ----------
@@ -249,7 +278,7 @@
 
         const icon = document.createElement('div');
         icon.className = 'file-icon';
-        const icons = { audio: '\u{1F3A7}', video: '\u{1F3AC}', image: '\u{1F5BC}', data: '\u{1F5C3}', text: '\u{1F4C4}' };
+        const icons = { audio: '\u{1F3A7}', video: '\u{1F3AC}', image: '\u{1F5BC}', data: '\u{1F5C3}', text: '\u{1F4C4}', pdf: '\u{1F4D5}' };
         icon.textContent = icons[entry.kind] || '\u{1F4C1}';
 
         const info = document.createElement('div');
@@ -423,6 +452,7 @@
             case 'image': return convertImage(baseName, entry);
             case 'data': return convertData(baseName, entry);
             case 'text': return convertText(baseName, entry);
+            case 'pdf': return convertPdf(baseName, entry);
         }
         throw new Error('Unknown file kind.');
     }
@@ -805,6 +835,14 @@
             const blob = await imageToPdf(entry.file, quality);
             return { blob, name: baseName + '.pdf' };
         }
+        if (fmt === 'tiff') {
+            const blob = await imageToTiff(entry.file);
+            return { blob, name: baseName + '.tiff' };
+        }
+        if (fmt === 'djvu') {
+            const blob = await imageToDjvu(entry.file);
+            return { blob, name: baseName + '.djvu' };
+        }
         throw new Error('Unsupported target format.');
     }
 
@@ -893,6 +931,58 @@
             }
         }
         return new Blob([buffer], { type: 'image/bmp' });
+    }
+
+    // Uncompressed 8-bit RGBA TIFF: header, pixels, then one directory.
+    async function imageToTiff(file) {
+        const img = await loadImage(file);
+        const { ctx, width, height } = canvasFromImage(img);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const dirOffset = 8 + pixels.length + (pixels.length & 1);
+        const tags = [
+            [256, 4, 1, width],            // ImageWidth
+            [257, 4, 1, height],           // ImageLength
+            [258, 3, 4, 0],                // BitsPerSample → offset, filled in below
+            [259, 3, 1, 1],                // Compression: none
+            [262, 3, 1, 2],                // Photometric: RGB
+            [273, 4, 1, 8],                // StripOffsets
+            [277, 3, 1, 4],                // SamplesPerPixel
+            [278, 4, 1, height],           // RowsPerStrip
+            [279, 4, 1, pixels.length],    // StripByteCounts
+            [338, 3, 1, 2]                 // ExtraSamples: unassociated alpha
+        ];
+        const dirSize = 2 + tags.length * 12 + 4;
+        const out = new Uint8Array(dirOffset + dirSize + 8);
+        const view = new DataView(out.buffer);
+        writeAscii(view, 0, 'II');
+        view.setUint16(2, 42, true);
+        view.setUint32(4, dirOffset, true);
+        out.set(pixels, 8);
+        const bitsOffset = dirOffset + dirSize;
+        tags[2][3] = bitsOffset;
+        view.setUint16(dirOffset, tags.length, true);
+        tags.forEach(([tag, type, count, value], i) => {
+            const o = dirOffset + 2 + i * 12;
+            view.setUint16(o, tag, true);
+            view.setUint16(o + 2, type, true);
+            view.setUint32(o + 4, count, true);
+            if (type === 3 && count === 1) view.setUint16(o + 8, value, true);
+            else view.setUint32(o + 8, value, true);
+        });
+        for (let i = 0; i < 4; i++) view.setUint16(bitsOffset + i * 2, 8, true);
+        return new Blob([out], { type: 'image/tiff' });
+    }
+
+    async function imageToDjvu(file) {
+        if (typeof DjVuWriter === 'undefined') throw new Error('DjVu encoder unavailable.');
+        const img = await loadImage(file);
+        const { ctx, width, height } = canvasFromImage(img);
+        ctx.globalCompositeOperation = 'destination-over';
+        ctx.fillStyle = '#ffffff'; // DjVu pages have no alpha
+        ctx.fillRect(0, 0, width, height);
+        const pixels = ctx.getImageData(0, 0, width, height).data;
+        const page = DjVuWriter.encodePage(pixels, width, height, { dpi: 100 });
+        return new Blob([DjVuWriter.buildDocument([page])], { type: 'image/vnd.djvu' });
     }
 
     const ICO_SIZES = [16, 32, 48, 64];
@@ -1138,32 +1228,200 @@
         return text.replace(/[\\()]/g, '\\$&');
     }
 
+    // ---------- PDF → DjVu, page images, text ----------
+    const PDF_MAX_PIXELS = 24e6; // per page, to stay inside canvas limits
+    let pdfLibPromise = null;
+
+    function loadScript(src) {
+        return new Promise((resolve, reject) => {
+            const el = document.createElement('script');
+            el.src = src;
+            el.onload = resolve;
+            el.onerror = () => reject(new Error('Could not load ' + src.split('?')[0] + '.'));
+            document.head.appendChild(el);
+        });
+    }
+
+    // pdf.js is large, so it is only fetched when a PDF is actually converted.
+    function loadPdfLib() {
+        if (!pdfLibPromise) {
+            pdfLibPromise = loadScript('pdf.min.js?v=1').then(() => {
+                if (typeof pdfjsLib === 'undefined') throw new Error('The PDF reader failed to load.');
+                pdfjsLib.GlobalWorkerOptions.workerSrc = 'pdf.worker.min.js?v=1';
+                return pdfjsLib;
+            });
+            pdfLibPromise.catch(() => { pdfLibPromise = null; });
+        }
+        return pdfLibPromise;
+    }
+
+    async function openPdf(file) {
+        const lib = await loadPdfLib();
+        try {
+            return await lib.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+        } catch (err) {
+            if (err && err.name === 'PasswordException') throw new Error('This PDF is password-protected.');
+            throw new Error("Couldn't read this PDF — it may be damaged.");
+        }
+    }
+
+    async function renderPdfPage(doc, number, dpi) {
+        const page = await doc.getPage(number);
+        let scale = dpi / 72;
+        const base = page.getViewport({ scale: 1 });
+        const pixels = base.width * base.height * scale * scale;
+        if (pixels > PDF_MAX_PIXELS) scale *= Math.sqrt(PDF_MAX_PIXELS / pixels);
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        await page.render({ canvasContext: ctx, viewport, background: '#ffffff' }).promise;
+        page.cleanup();
+        return { canvas, ctx, width: canvas.width, height: canvas.height, dpi: Math.round(scale * 72) };
+    }
+
+    async function convertPdf(baseName, entry) {
+        const fmt = pdfFormatSel.value;
+        const dpi = parseInt(pdfDpiSel.value, 10) || 150;
+        const doc = await openPdf(entry.file);
+        try {
+            const count = doc.numPages;
+            const pagesNote = count + (count === 1 ? ' page' : ' pages');
+
+            if (fmt === 'txt') {
+                const parts = [];
+                for (let n = 1; n <= count; n++) {
+                    const page = await doc.getPage(n);
+                    const content = await page.getTextContent();
+                    let text = '';
+                    for (const item of content.items) {
+                        if (typeof item.str !== 'string') continue;
+                        text += item.str + (item.hasEOL ? '\n' : '');
+                    }
+                    parts.push(text.replace(/[ \t]+\n/g, '\n').trim());
+                    page.cleanup();
+                    setProgress(entry, n / count);
+                }
+                const text = parts.join('\n\n').trim();
+                if (!text) throw new Error('No text found — this PDF looks like scanned pages.');
+                return { blob: new Blob([text + '\n'], { type: 'text/plain' }), name: baseName + '.txt', note: pagesNote };
+            }
+
+            if (fmt === 'djvu') {
+                if (typeof DjVuWriter === 'undefined') throw new Error('DjVu encoder unavailable.');
+                const pages = [];
+                for (let n = 1; n <= count; n++) {
+                    const r = await renderPdfPage(doc, n, dpi);
+                    const pixels = r.ctx.getImageData(0, 0, r.width, r.height).data;
+                    r.canvas.width = r.canvas.height = 0; // release the canvas memory now
+                    await yieldToUi();
+                    pages.push(DjVuWriter.encodePage(pixels, r.width, r.height, { dpi: r.dpi }));
+                    setProgress(entry, n / count);
+                    await yieldToUi();
+                }
+                const bytes = DjVuWriter.buildDocument(pages);
+                return { blob: new Blob([bytes], { type: 'image/vnd.djvu' }), name: baseName + '.djvu', note: pagesNote };
+            }
+
+            // PNG / JPEG: one image per page, zipped when there are several
+            const ext = fmt === 'jpeg' ? 'jpg' : 'png';
+            const files = [];
+            const digits = Math.max(2, String(count).length);
+            for (let n = 1; n <= count; n++) {
+                const r = await renderPdfPage(doc, n, dpi);
+                const blob = await canvasToBlob(r.canvas, 'image/' + fmt, 0.9);
+                r.canvas.width = r.canvas.height = 0;
+                if (count === 1) return { blob, name: baseName + '.' + ext, note: pagesNote };
+                files.push({
+                    name: baseName + '-' + String(n).padStart(digits, '0') + '.' + ext,
+                    data: new Uint8Array(await blob.arrayBuffer())
+                });
+                setProgress(entry, n / count);
+            }
+            return { blob: makeZip(files), name: baseName + '-pages.zip', note: pagesNote + ' zipped' };
+        } finally {
+            doc.destroy();
+        }
+    }
+
     // ---------- Data (CSV / TSV / JSON) ----------
     async function convertData(baseName, entry) {
         const target = dataFormatSel.value;
         const ext = (entry.file.name.split('.').pop() || '').toLowerCase();
-        const sourceIsJson = ext === 'json';
+        if (target === ext) return { blob: null, name: '', note: 'already ' + target.toUpperCase() };
 
-        if (target === 'json') {
-            if (sourceIsJson) return { blob: null, name: '', note: 'already JSON' };
-            const text = await entry.file.text();
-            const rows = parseDelimited(text, ext === 'tsv' ? '\t' : sniffDelimiter(text));
-            const json = tableToJson(rows);
-            const blob = new Blob([JSON.stringify(json, null, 2)], { type: 'application/json' });
-            return { blob, name: baseName + '.json', note: json.length + ' rows' };
-        }
-        // target CSV
-        if (!sourceIsJson) return { blob: null, name: '', note: 'already CSV/TSV' };
         const text = await entry.file.text();
         let data;
-        try {
-            data = JSON.parse(text);
-        } catch (e) {
-            throw new Error('Invalid JSON file.');
+        if (ext === 'json') {
+            try {
+                data = JSON.parse(text);
+            } catch (e) {
+                throw new Error('Invalid JSON file.');
+            }
+        } else {
+            data = tableToJson(parseDelimited(text, ext === 'tsv' ? '\t' : sniffDelimiter(text)));
         }
-        const csv = jsonToCsv(data, ',');
-        const blob = new Blob([csv], { type: 'text/csv' });
-        return { blob, name: baseName + '.csv', note: csv.split('\n').length - 1 + ' rows' };
+        const rows = (n) => n + (n === 1 ? ' row' : ' rows');
+
+        if (target === 'json') {
+            const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+            return { blob, name: baseName + '.json', note: Array.isArray(data) ? rows(data.length) : '' };
+        }
+        if (target === 'yaml') {
+            const blob = new Blob([toYaml(data)], { type: 'application/yaml' });
+            return { blob, name: baseName + '.yaml' };
+        }
+        const out = jsonToCsv(data, target === 'tsv' ? '\t' : ',');
+        const blob = new Blob([out], { type: target === 'tsv' ? 'text/tab-separated-values' : 'text/csv' });
+        return { blob, name: baseName + '.' + target, note: rows(Math.max(0, out.split('\n').length - 2)) };
+    }
+
+    // ---------- YAML ----------
+    function yamlScalar(value) {
+        if (value === null || value === undefined) return 'null';
+        if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+        if (typeof value === 'boolean') return String(value);
+        const s = String(value);
+        // Plain style only when it cannot be mistaken for another type or for syntax
+        const plain = /^[A-Za-z_\/][A-Za-z0-9_ .\/()@%+-]*$/.test(s) && !/\s$/.test(s) &&
+            !/^(true|false|null|yes|no|on|off|y|n)$/i.test(s) && !/^[.+-]?(inf|nan)$/i.test(s);
+        return plain ? s : JSON.stringify(s);
+    }
+
+    function toYaml(value) {
+        const lines = [];
+        const isBranch = (v) => v !== null && typeof v === 'object' &&
+            (Array.isArray(v) ? v.length > 0 : Object.keys(v).length > 0);
+        const empty = (v) => (Array.isArray(v) ? '[]' : '{}');
+        const leaf = (v) => (v !== null && typeof v === 'object' ? empty(v) : yamlScalar(v));
+
+        // Writes `value` as a block; `first` is text already owed to its first line ("- " or "").
+        function emit(value, indent, first) {
+            const pad = ' '.repeat(indent);
+            if (Array.isArray(value)) {
+                value.forEach((item, i) => {
+                    const lead = (i === 0 ? first : pad) + '- ';
+                    if (isBranch(item)) emit(item, indent + 2, lead);
+                    else lines.push(lead + leaf(item));
+                });
+            } else {
+                Object.keys(value).forEach((key, i) => {
+                    const lead = (i === 0 ? first : pad) + yamlScalar(key) + ':';
+                    const item = value[key];
+                    if (isBranch(item)) {
+                        lines.push(lead);
+                        emit(item, indent + 2, ' '.repeat(indent + 2));
+                    } else {
+                        lines.push(lead + ' ' + leaf(item));
+                    }
+                });
+            }
+        }
+
+        if (isBranch(value)) emit(value, 0, '');
+        else lines.push(leaf(value));
+        return lines.join('\n') + '\n';
     }
 
     function sniffDelimiter(text) {
