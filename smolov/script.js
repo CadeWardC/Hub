@@ -1,6 +1,6 @@
 // ========================================
 // SMOLOV JR. CALCULATOR - 3 WEEK PROTOCOL
-// Connected to Supabase (Postgres via PostgREST)
+// Plans and maxes are saved on this device (see storage.js)
 // ========================================
 
 (function() {
@@ -41,7 +41,7 @@
     const customLiftWrap = document.getElementById('customLiftWrap');
     const customLiftInput = document.getElementById('customLiftInput');
 
-    // --- Supabase Integration ---
+    // --- Saved plans ---
     async function loadPlanFromDB() {
         loadingScreen?.classList.remove('hidden');
         setupScreen.classList.add('hidden');
@@ -115,16 +115,12 @@
                 last_completed_date: lastCompleted
             };
             
-            if (planId) {
-                await SmolovPlansAPI.update(planId, payload);
-                showDbStatus('Plan saved to database');
-            } else {
-                const res = await SmolovPlansAPI.create(payload);
-                if (res && res.data && res.data.id) {
-                    planId = res.data.id;
-                    showDbStatus('Plan created in database');
-                }
-            }
+            let res = planId ? await SmolovPlansAPI.update(planId, payload) : null;
+            // No saved plan with that id (or none yet): store it as a new one
+            if (!res || res.status === 404) res = await SmolovPlansAPI.create(payload);
+            if (!res || res.error || !res.data) throw new Error((res && res.message) || 'Save failed');
+            planId = res.data.id;
+            showDbStatus('Plan saved on this device');
 
             // Update local liftPlans map
             liftPlans[selectedLift] = {
@@ -143,7 +139,7 @@
             renderLiftTabs();
         } catch (e) {
             console.error('Failed to save plan:', e);
-            showDbStatus('Save failed — check console');
+            showDbStatus('Save failed — this browser is blocking storage');
         } finally {
             isSaving = false;
         }
@@ -412,7 +408,7 @@
         document.getElementById('todayTab')?.classList.add('active');
         renderAll();
         
-        // Auto-save new plan to Supabase
+        // Auto-save new plan on this device
         await savePlanToDB();
 
         // Log starting max to Lift_Maxes
@@ -1054,7 +1050,7 @@
         hideAddLift();
     });
 
-    // --- Init: Try load from Supabase ---
+    // --- Init: load the saved plan ---
     loadPlanFromDB();
 
 })();

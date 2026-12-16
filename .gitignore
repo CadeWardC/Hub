@@ -1,7 +1,6 @@
 /.playwright-mcp
 pass.txt
 .env
-smolov/config.js
 
 # Python story-builder artifacts
 __pycache__/
