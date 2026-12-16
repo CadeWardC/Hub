@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Conversions — Local File Converter</title>
-    <meta name="description" content="Convert media, images, data, and text files entirely in your browser: MP4 to MP3 or GIF, PDF to DjVu, images or text, images to ICO, TIFF or PDF, CSV to JSON or YAML, and more. Files never leave your device.">
+    <meta name="description" content="Convert media, images, data, and text files entirely in your browser: MP4 to MP3 or GIF, PDF to DjVu, images or text, HEIC photos to JPEG or PNG, images to ICO, TIFF or PDF, CSV to JSON or YAML, and more. Files never leave your device.">
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#128260;</text></svg>">
     <link rel="stylesheet" href="styles.css?v=4">
 </head>
@@ -110,7 +110,7 @@
             <p class="format-hint">
                 <strong>Audio &amp; video</strong> (MP4, MOV, WebM, M4A, MP3, WAV, OGG&hellip;) &rarr; MP3, WAV, Opus, GIF, WebM, or a PNG frame &middot;
                 <strong>PDF</strong> &rarr; DjVu, PNG or JPEG pages, or plain text &middot;
-                <strong>images</strong> (PNG, JPG, WebP, GIF, BMP, SVG) &rarr; JPEG, PNG, WebP, BMP, GIF, ICO, TIFF, PDF, or DjVu &middot;
+                <strong>images</strong> (PNG, JPG, HEIC, WebP, GIF, BMP, SVG) &rarr; JPEG, PNG, WebP, BMP, GIF, ICO, TIFF, PDF, or DjVu &middot;
                 <strong>CSV / TSV / JSON</strong> &rarr; JSON, CSV, TSV, or YAML &middot;
                 <strong>TXT / Markdown</strong> &rarr; PDF
             </p>
@@ -128,12 +128,12 @@
     </main>
 
     <input type="file" id="file-input" multiple hidden
-           accept="audio/*,video/*,image/*,.mp4,.mov,.m4v,.webm,.mkv,.m4a,.mp3,.wav,.ogg,.oga,.flac,.opus,.aac,.wma,.aif,.aiff,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,.ico,.csv,.tsv,.json,.txt,.md,.markdown,.pdf,application/pdf">
+           accept="audio/*,video/*,image/*,.mp4,.mov,.m4v,.webm,.mkv,.m4a,.mp3,.wav,.ogg,.oga,.flac,.opus,.aac,.wma,.aif,.aiff,.png,.jpg,.jpeg,.webp,.gif,.bmp,.svg,.avif,.ico,.csv,.tsv,.json,.txt,.md,.markdown,.pdf,application/pdf,.heic,.heif,image/heic,image/heif">
     <div id="toast" class="toast" role="status" hidden></div>
 
     <script src="lame.min.js?v=1"></script>
     <script src="gifenc.js?v=1"></script>
     <script src="djvu.js?v=1"></script>
-    <script src="app.js?v=4"></script>
+    <script src="app.js?v=5"></script>
 </body>
 </html>

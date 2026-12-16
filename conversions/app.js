@@ -3,6 +3,8 @@
    Audio/video → MP3 (lamejs), WAV (Web Audio), Opus/M4A/WebM/MP4
    (MediaRecorder), animated GIF (gifenc), PNG frame grab
    Images      → JPEG/PNG/WebP (canvas), BMP, GIF, ICO, TIFF, PDF, DjVu
+                 (HEIC/HEIF photos are read with libheif where the
+                 browser cannot decode them itself)
    PDF         → DjVu (djvu.js), PNG/JPEG pages, text (pages read
                  with pdf.js, loaded the first time a PDF is converted)
    CSV/TSV/JSON → JSON, CSV, TSV or YAML
@@ -179,7 +181,7 @@
     // ---------- Kind & format model ----------
     const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'oga', 'opus', 'flac', 'wma', 'aif', 'aiff'];
     const VIDEO_EXTS = ['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi'];
-    const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'ico'];
+    const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg', 'avif', 'ico', 'heic', 'heif'];
     const DATA_EXTS = ['csv', 'tsv', 'json'];
     const TEXT_EXTS = ['txt', 'md', 'markdown'];
 
@@ -846,19 +848,78 @@
         throw new Error('Unsupported target format.');
     }
 
+    function isHeic(file) {
+        return /\.(heic|heif)$/i.test(file.name) || /^image\/hei[cf]/i.test(file.type || '');
+    }
+
+    // Resolves to something drawImage() accepts: an <img>, or for HEIC photos
+    // the browser cannot decode itself (anything but Safari), a canvas.
     function loadImage(file) {
         return new Promise((resolve, reject) => {
             const url = URL.createObjectURL(file);
             const img = new Image();
             img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('Unsupported image.')); };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                if (isHeic(file)) decodeHeic(file).then(resolve, reject);
+                else reject(new Error('Unsupported image.'));
+            };
             img.src = url;
         });
     }
 
+    // libheif is large (2 MB), so it is only fetched when a HEIC file needs it.
+    let heifLibPromise = null;
+    function loadHeifLib() {
+        if (!heifLibPromise) {
+            heifLibPromise = loadScript('libheif-bundle.js?v=1').then(async () => {
+                if (typeof libheif === 'undefined') throw new Error('The HEIC reader failed to load.');
+                const lib = libheif();
+                if (lib.ready) await lib.ready;
+                for (let i = 0; i < 200 && !lib.HeifDecoder; i++) await new Promise((r) => setTimeout(r, 25));
+                if (!lib.HeifDecoder) throw new Error('The HEIC reader failed to start.');
+                return lib;
+            });
+            heifLibPromise.catch(() => { heifLibPromise = null; });
+        }
+        return heifLibPromise;
+    }
+
+    async function decodeHeic(file) {
+        const lib = await loadHeifLib();
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let images;
+        try {
+            images = new lib.HeifDecoder().decode(bytes);
+        } catch (e) {
+            images = null;
+        }
+        if (!images || !images.length) throw new Error("Couldn't read this HEIC file.");
+        try {
+            const image = images[0]; // the primary picture; bursts and depth maps are ignored
+            const width = image.get_width();
+            const height = image.get_height();
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            const pixels = ctx.createImageData(width, height);
+            await new Promise((resolve, reject) => {
+                image.display(pixels, (shown) => {
+                    if (shown) resolve();
+                    else reject(new Error("Couldn't decode this HEIC file."));
+                });
+            });
+            ctx.putImageData(pixels, 0, 0);
+            return canvas;
+        } finally {
+            for (const image of images) { if (image.free) image.free(); }
+        }
+    }
+
     function canvasFromImage(img) {
-        const width = img.naturalWidth || 1024;
-        const height = img.naturalHeight || 1024;
+        const width = img.naturalWidth || img.width || 1024;
+        const height = img.naturalHeight || img.height || 1024;
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
