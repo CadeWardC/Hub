@@ -378,6 +378,9 @@ select:focus { border-color: var(--accent); }
     .app-header { padding: 0 0.9rem; }
     .settings-bar { padding: 0.6rem 0.9rem; }
     .privacy-note { display: none; }
+    .setting-group { flex-wrap: wrap; min-width: 0; }
+    .setting-label { white-space: nowrap; }
+    .quality-field input[type="range"] { width: 84px; }
     .content { padding: 1.25rem 0.9rem 2rem; }
     .file-row { flex-wrap: wrap; }
     .file-actions { margin-left: calc(40px + 0.9rem); }
