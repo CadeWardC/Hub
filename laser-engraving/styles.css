@@ -1532,3 +1532,98 @@ body {
         height: 32px;
     }
 }
+
+/* ---------- Imported SVG colour layers ---------- */
+.vec-layer {
+    padding: 0.6rem;
+    margin-bottom: 0.6rem;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.02);
+}
+.vec-layer.off { opacity: 0.6; }
+.vec-layer-head {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+    font-size: 0.8rem;
+}
+.vec-swatch {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    flex: none;
+}
+.vec-count {
+    margin-left: auto;
+    font-size: 0.7rem;
+    color: #a1a1aa;
+}
+.vec-layer .prop-mode-toggle { margin-bottom: 0.5rem; }
+.vec-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 0.5rem;
+}
+
+/* ---------- Large board dialog ---------- */
+.board-modal {
+    width: 560px;
+    max-height: calc(100vh - 2rem);
+    display: flex;
+    flex-direction: column;
+}
+.board-modal .obj-modal-body {
+    overflow-y: auto;
+    font-size: 0.82rem;
+    color: #d4d4d8;
+}
+.board-section + .board-section {
+    margin-top: 1rem;
+    padding-top: 1rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.board-section h3 {
+    margin: 0 0 0.6rem;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #a1a1aa;
+}
+.board-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 0.75rem;
+}
+.board-grid-4 { grid-template-columns: repeat(4, 1fr); }
+.board-positions, .board-steps {
+    margin: 0;
+    padding-left: 1.1rem;
+}
+.board-positions > li {
+    padding: 0.6rem;
+    margin-bottom: 0.6rem;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+}
+.board-positions > li.focus { border-color: #d4a853; }
+.board-positions p, .board-steps li { margin: 0.35rem 0; line-height: 1.45; }
+.board-position-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+.board-position-head .prop-mode-btn { width: auto; flex: none; }
+.board-positions .prop-mode-btn { margin-top: 0.35rem; }
+.board-measure { margin-top: 0.4rem; }
+.board-measure summary { cursor: pointer; color: #a1a1aa; }
+.board-warning {
+    color: #fbbf24;
+    margin: 0.35rem 0;
+}
+.board-modal .panel-hint,
+.vec-layer ~ .panel-hint,
+.prop-section > .panel-hint { text-align: left; }

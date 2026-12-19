@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LaserEngraving</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>✦</text></svg>">
-    <link rel="stylesheet" href="styles.css?v=7">
+    <link rel="stylesheet" href="styles.css?v=9">
 </head>
 <body>
     <div id="app">
@@ -106,11 +106,18 @@
                         </svg>
                     </button>
                     <div class="toolbar-divider"></div>
-                    <button class="tool-btn" id="tool-upload" title="Upload image">
+                    <button class="tool-btn" id="tool-upload" title="Add a picture or SVG">
                         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
                             <polyline points="17 8 12 3 7 8"/>
                             <line x1="12" y1="3" x2="12" y2="15"/>
+                        </svg>
+                    </button>
+                    <button class="tool-btn" id="tool-board" title="Large board: split a job bigger than the laser into positions">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="2" y="5" width="20" height="14" rx="1"/>
+                            <line x1="12" y1="5" x2="12" y2="19" stroke-dasharray="2 2"/>
+                            <line x1="2" y1="12" x2="22" y2="12" stroke-dasharray="2 2"/>
                         </svg>
                     </button>
                     <div class="toolbar-divider"></div>
@@ -196,6 +203,7 @@
                             <rect id="grid-50" x="0" y="0" width="0" height="0" fill="url(#grid-50)"/>
                             <rect id="bed-rect" x="0" y="0" fill="none" stroke="#d4a853" stroke-width="2" rx="2"/>
                             <g id="objects-layer"></g>
+                            <g id="board-layer" pointer-events="none"></g>
                             <g id="selection-layer"></g>
                         </g>
                     </svg>
@@ -294,7 +302,7 @@
                 <span id="status-file">Untitled</span>
             </div>
 
-            <input type="file" id="image-input" accept="image/*" hidden>
+            <input type="file" id="image-input" accept="image/*,.svg" multiple hidden>
             <input type="file" id="project-input" accept=".laser,.json,application/json" hidden>
         </div>
     </div>
@@ -351,6 +359,18 @@
         </div>
     </div>
 
-    <script src="script.js?v=20"></script>
+    <!-- Large board dialog -->
+    <div class="obj-modal-overlay hidden" id="board-modal">
+        <div class="obj-modal board-modal" role="dialog" aria-labelledby="board-modal-title">
+            <div class="obj-modal-header">
+                <span class="obj-modal-title" id="board-modal-title">Large board</span>
+                <button class="obj-modal-close" id="board-modal-close" title="Close">×</button>
+            </div>
+            <div class="obj-modal-body" id="board-modal-body"></div>
+        </div>
+    </div>
+
+    <script src="vector.js?v=2"></script>
+    <script src="script.js?v=22"></script>
 </body>
 </html>

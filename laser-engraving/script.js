@@ -79,7 +79,9 @@
 
     const PROJECT_FORMAT = 'laserengraving-project';
     const PROJECT_VERSION = 1;
-    const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline'];
+    const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline', 'vector'];
+    const BOARD_KEY = 'laserEngraving_board';
+    const V = window.LaserVector;
     const ROT_HANDLE_GAP = 24;   // screen px between the top edge and the rotate grip
     const ROT_SNAP_DEG = 15;     // Shift-drag rotation increment
 
@@ -262,13 +264,61 @@
         return null;
     }
 
+    // Large-board job settings (board size, alignment holes), kept per browser.
+    const BOARD_DEFAULTS = {
+        active: false, w: 1219.2, h: 609.6, holeD: 3, gap: 6, edge: 5, marginX: 5,
+        holePower: 100, holeSpeed: 300, holePasses: 3, checkPower: 1, checkSpeed: 600
+    };
+    function loadBoardJob() {
+        try {
+            const raw = JSON.parse(localStorage.getItem(BOARD_KEY) || 'null');
+            if (raw && typeof raw === 'object') {
+                const out = { ...BOARD_DEFAULTS };
+                for (const k of Object.keys(BOARD_DEFAULTS)) {
+                    if (k === 'active') out.active = !!raw.active;
+                    else if (Number.isFinite(raw[k]) && raw[k] >= 0) out[k] = raw[k];
+                }
+                return out;
+            }
+        } catch (_e) {}
+        return { ...BOARD_DEFAULTS };
+    }
+    function saveBoardJob(job) {
+        try { localStorage.setItem(BOARD_KEY, JSON.stringify(job)); } catch (_e) {}
+    }
+
+    // Starting laser settings per SVG colour. Colours never store power, so these
+    // are only a first guess: the user sets real values from a test on their wood.
+    function defaultVectorOp(kind, color) {
+        if (kind === 'fill') {
+            if (color === '#ffffff') return { op: 'off', power: 20, speed: 4000, passes: 1, interval: 0.1 };
+            const tone = { '#ff8000': 20, '#0000ff': 30, '#000000': 50 }[color] || 30;
+            return { op: 'fill', power: tone, speed: 4000, passes: 1, interval: 0.1 };
+        }
+        if (color === '#ff0000') return { op: 'line', power: 100, speed: 300, passes: 1, interval: 0.1 };
+        if (color === '#ffffff') return { op: 'off', power: 20, speed: 2000, passes: 1, interval: 0.1 };
+        return { op: 'line', power: 20, speed: 2000, passes: 1, interval: 0.1 };
+    }
+
+    function colorName(c) {
+        const names = { '#ff0000': 'Red', '#0000ff': 'Blue', '#000000': 'Black', '#ff8000': 'Orange', '#ffa500': 'Orange',
+            '#00ff00': 'Green', '#008000': 'Green', '#ffffff': 'White', '#ffff00': 'Yellow', '#ff00ff': 'Magenta', '#00ffff': 'Cyan' };
+        return names[c] || c;
+    }
+
     // ========================================
     // CAD ENGINE
     // ========================================
 
     class CADApp {
         constructor(bedSize) {
-            this.bed = { x: bedSize.x, y: bedSize.y };
+            // laser = the machine's work area; board = optional larger piece of
+            // wood the design is laid out on. The canvas (bed) shows the board when set.
+            this.laser = { x: bedSize.x, y: bedSize.y };
+            this.boardJob = loadBoardJob();
+            this.board = this.boardJob.active ? { x: this.boardJob.w, y: this.boardJob.h } : null;
+            this.bed = this.board ? { ...this.board } : { ...this.laser };
+            this.boardMeasured = {};
             this.scale = 2;
             this.offset = { x: 60, y: 60 };
             this.tool = 'select';
@@ -373,7 +423,10 @@
                 presetManageList: document.getElementById('preset-manage-list'),
                 layerContextMenu: document.getElementById('layer-context-menu'),
                 presetSave: document.getElementById('preset-save'),
-                presetCancel: document.getElementById('preset-cancel')
+                presetCancel: document.getElementById('preset-cancel'),
+                boardLayer: document.getElementById('board-layer'),
+                boardModal: document.getElementById('board-modal'),
+                boardBody: document.getElementById('board-modal-body')
             };
             this.dom.bedRect.setAttribute('width', this.bed.x);
             this.dom.bedRect.setAttribute('height', this.bed.y);
@@ -391,7 +444,13 @@
         }
 
         setBedSize(size) {
-            this.bed = { x: size.x, y: size.y };
+            this.laser = { x: size.x, y: size.y };
+            this.applyCanvasSize();
+        }
+
+        // Canvas = the board in board mode, otherwise the laser work area.
+        applyCanvasSize() {
+            this.bed = this.board ? { ...this.board } : { ...this.laser };
             this.dom.bedRect.setAttribute('width', this.bed.x);
             this.dom.bedRect.setAttribute('height', this.bed.y);
             const inset = 1;
@@ -451,6 +510,18 @@
             });
             this.on(document.getElementById('tool-redo'), 'click', () => {
                 this.redo();
+            });
+
+            // Large board / positions dialog
+            this.on(document.getElementById('tool-board'), 'click', () => this.openBoardDialog());
+            this.on(document.getElementById('board-modal-close'), 'click', () => this.closeBoardDialog());
+            this.on(this.dom.boardModal, 'mousedown', (e) => {
+                if (e.target === this.dom.boardModal) this.closeBoardDialog();
+            });
+            this.on(this.dom.boardBody, 'change', (e) => this.onBoardInput(e));
+            this.on(this.dom.boardBody, 'click', (e) => this.onBoardClick(e));
+            this.on(window, 'keydown', (e) => {
+                if (e.key === 'Escape' && !this.dom.boardModal.classList.contains('hidden')) this.closeBoardDialog();
             });
 
             // Upload image
@@ -640,7 +711,14 @@
         // ---------- IMAGE UPLOAD ----------
 
         handleImageUpload(e) {
-            const file = e.target.files[0];
+            const files = Array.from(e.target.files || []);
+            const svgs = files.filter(f => /\.svg$/i.test(f.name) || f.type === 'image/svg+xml');
+            if (svgs.length) {
+                this.importSvgFiles(svgs);
+                this.dom.imageInput.value = '';
+                return;
+            }
+            const file = files[0];
             if (!file || !file.type.startsWith('image/')) return;
             const reader = new FileReader();
             reader.onload = (ev) => {
@@ -1122,7 +1200,7 @@
                 if (o.visible === false) continue;
                 // Test in the object's local frame so rotated shapes hit accurately.
                 const p = this.toLocal(o, wx, wy);
-                if (o.type === 'rect' || o.type === 'image' || o.type === 'text') {
+                if (o.type === 'rect' || o.type === 'image' || o.type === 'text' || o.type === 'vector') {
                     if (p.x >= o.x && p.x <= o.x + o.width && p.y >= o.y && p.y <= o.y + o.height) {
                         return o;
                     }
@@ -1278,7 +1356,7 @@
                 nh = bottom - ny;
             }
 
-            if (o.type === 'image') {
+            if (o.type === 'image' || o.type === 'vector') {
                 const horizontal = h.includes('l') || h.includes('r');
                 const vertical = h.includes('t') || h.includes('b');
                 const scale = Math.max(1 / s.w, 1 / s.h,
@@ -1349,11 +1427,11 @@
         // ---------- OBJECT MANAGEMENT ----------
 
         addObject(props, skipUndo) {
-            const typeLabel = { rect: 'Rectangle', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline' };
+            const typeLabel = { rect: 'Rectangle', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG' };
             const base = typeLabel[props.type] || 'Object';
             let count = 1;
             while (this.objects.some(o => o.name === base + ' ' + count)) count++;
-            const obj = { ...props, id: this.nextId++, mode: props.mode || this.mode, name: base + ' ' + count, visible: true, passes: props.passes || 1, presetName: props.presetName || '', rotation: normalizeAngle(props.rotation || 0) };
+            const obj = { ...props, id: this.nextId++, mode: props.mode || this.mode, name: props.name || (base + ' ' + count), visible: true, passes: props.passes || 1, presetName: props.presetName || '', rotation: normalizeAngle(props.rotation || 0) };
             if (props.type === 'text') {
                 this.measureTextObject(obj);
             }
@@ -1462,7 +1540,7 @@
         // ---------- OBJECT INFO MODAL ----------
 
         objTypeLabel(obj) {
-            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Rectangle', text: 'Text', polyline: 'Polyline' };
+            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Rectangle', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing' };
             return typeLabels[obj.type] || 'Object';
         }
 
@@ -1563,7 +1641,8 @@
                         <label>Length</label>
                         <input type="number" id="prop-h" step="0.1" value="${fmt(obj.height)}"${obj.type === 'text' ? ' disabled' : ''}>
                     </div>
-                    ${obj.type === 'image' ? '<p class="panel-hint">Proportions locked. Changing width or length updates both.</p>' : ''}`;
+                    ${obj.type === 'image' ? '<p class="panel-hint">Proportions locked. Changing width or length updates both.</p>' : ''}
+                    ${obj.type === 'vector' ? `<p class="panel-hint">Proportions locked. Scale ${fmt(obj.width / obj.natW * 100)}% of the file's own size${Math.abs(obj.width / obj.natW - 1) > 0.0005 ? ' — files made to size should stay at 100%' : ''}.</p>` : ''}`;
                 posCollapse = `
                     <div class="prop-collapse${this.posOpen ? ' open' : ''}">
                         <button class="prop-collapse-toggle" data-toggle-pos>
@@ -1603,7 +1682,7 @@
             if (tab === 'dimensions') {
                 tabContent = `
                 <div class="prop-section">
-                    ${modeAndPreset}
+                    ${obj.type === 'vector' ? `<p class="panel-hint">${obj.layers.length} colour${obj.layers.length === 1 ? '' : 's'}${obj.fileName ? ' from ' + escapeHtml(obj.fileName) : ''}. Set cut, fill and power for each colour on the Laser Settings tab.</p>${(obj.warnings || []).map(w => `<p class="panel-hint">${escapeHtml(w)}</p>`).join('')}` : modeAndPreset}
                     ${textFields}
                     ${dimFields}
                     ${posCollapse}
@@ -1632,6 +1711,8 @@
                     <p class="panel-hint" id="session-status" role="status">Exports only this image. Keep the material and work origin unchanged between sessions. Download both files with the same settings. Outlines export separately through the main export button.</p>
                     ` : ''}
                 </div>`;
+            } else if (obj.type === 'vector') {
+                tabContent = this.vectorLayersHTML(obj);
             } else {
                 tabContent = `
                 <div class="prop-section">
@@ -1720,6 +1801,10 @@
             if (!this.selectedId) return;
             const obj = this.objects.find(o => o.id === this.selectedId);
             if (!obj) return;
+            if (obj.type === 'vector' && e.target.dataset.vk) {
+                this.onVectorLayerInput(obj, e.target);
+                return;
+            }
             const id = e.target.id;
             if (id === 'prop-name') {
                 const oldName = obj.name;
@@ -1792,7 +1877,7 @@
             const propMap = { 'prop-x': 'x', 'prop-y': 'y', 'prop-w': 'width', 'prop-h': 'height', 'prop-power': 'power', 'prop-speed': 'speed', 'prop-passes': 'passes', 'prop-session-split': 'sessionSplit' };
             const prop = propMap[id];
             if (!prop) return;
-            if (obj.type === 'image' && (id === 'prop-w' || id === 'prop-h')) {
+            if ((obj.type === 'image' || obj.type === 'vector') && (id === 'prop-w' || id === 'prop-h')) {
                 const oldW = obj.width, oldH = obj.height;
                 const scale = Math.max(0.1 / oldW, 0.1 / oldH,
                     val / (id === 'prop-w' ? oldW : oldH));
@@ -1821,6 +1906,12 @@
         }
 
         onPropChange(e) {
+            const vopBtn = e.target.closest ? e.target.closest('[data-vop]') : null;
+            if (vopBtn) {
+                const obj = this.objects.find(o => o.id === this.selectedId);
+                if (obj && obj.type === 'vector') this.setVectorOps(obj, Number(vopBtn.dataset.vl), { op: vopBtn.dataset.vop });
+                return;
+            }
             if (e.target.id === 'prop-pause-split') {
                 const obj = this.objects.find(o => o.id === this.selectedId);
                 if (!obj) return;
@@ -2202,7 +2293,8 @@
                 format: PROJECT_FORMAT,
                 version: PROJECT_VERSION,
                 savedAt: new Date().toISOString(),
-                bed: { x: this.bed.x, y: this.bed.y },
+                bed: { x: this.laser.x, y: this.laser.y },
+                board: this.board ? { x: this.board.x, y: this.board.y } : null,
                 mode: this.mode,
                 view: { scale: this.scale, offset: { x: this.offset.x, y: this.offset.y } },
                 nextId: this.nextId,
@@ -2341,6 +2433,13 @@
         applyProject(data) {
             // Bed size first: it drives fitToView and is persisted for onboarding.
             const bed = data.bed;
+            const board = data.board;
+            const hasBoard = board && isFinite(board.x) && isFinite(board.y) && board.x > 0 && board.y > 0;
+            this.board = hasBoard ? { x: board.x, y: board.y } : null;
+            this.boardJob.active = !!hasBoard;
+            if (hasBoard) { this.boardJob.w = board.x; this.boardJob.h = board.y; }
+            saveBoardJob(this.boardJob);
+            this.boardMeasured = {};
             if (bed && isFinite(bed.x) && isFinite(bed.y) && bed.x > 0 && bed.y > 0) {
                 if (bed.x !== this.bed.x || bed.y !== this.bed.y) {
                     dlog('open', `bed size changing ${this.bed.x}x${this.bed.y} -> ${bed.x}x${bed.y}`);
@@ -2349,6 +2448,7 @@
                 this.setBedSize({ x: bed.x, y: bed.y });
             } else {
                 dwarn('open', 'project has no valid bed size — keeping the current one', bed);
+                this.applyCanvasSize();
             }
 
             // Restore objects verbatim — addObject() would renumber ids and rename layers.
@@ -2456,6 +2556,10 @@
         }
 
         async exportGC() {
+            if (this.board) {
+                this.openBoardDialog();
+                return;
+            }
             const validObjects = this.objects.filter(o => o.visible !== false && typeof o.power === 'number' && typeof o.speed === 'number' && o.power > 0 && o.speed > 0);
             dlog('export', `${validObjects.length} of ${this.objects.length} objects are exportable`,
                 this.objects.map(o => ({
@@ -2587,6 +2691,7 @@
             if (obj.type === 'ellipse') return this.generateEllipseMoves(obj);
             if (obj.type === 'text') return this.generateTextMoves(obj);
             if (obj.type === 'polyline') return this.generatePolylineMoves(obj);
+            if (obj.type === 'vector') return this.generateVectorMoves(obj);
             return [];
         }
 
@@ -2776,7 +2881,7 @@
             const isCircle = Math.abs(rx - ry) < 0.1;
             for (let pass = 0; pass < passes; pass++) {
                 if (obj.mode === 'cut') {
-                    if (isCircle) {
+                    if (isCircle && !this.noArcs) {
                         // A circle rotated about its own centre is the same circle,
                         // so the arc needs no rotation maths — emit it as-is.
                         const r = rx;
@@ -3030,6 +3135,8 @@
                 }
             } else if (obj.type === 'image') {
                 return null;
+            } else if (obj.type === 'vector') {
+                return this.estimateVectorSeconds(obj);
             } else if (obj.type === 'text') {
                 distance = (obj.text || '').trim() ? w * Math.ceil(obj.fontSize * 12) : 0;
             } else return null;
@@ -3082,8 +3189,10 @@
         }
 
         renderObjects() {
+            this.objects.forEach(o => { if (o.type === 'vector') this.syncVectorPower(o); });
             const svg = this.objects.filter(o => o.visible !== false).map(o => this.objectToSVG(o)).join('');
             this.dom.objectsLayer.innerHTML = svg;
+            this.scheduleBoardPlan();
             clearTimeout(this.timeEstimateTimer);
             this.timeEstimateRevision = (this.timeEstimateRevision || 0) + 1;
             this.timeEstimateTimer = setTimeout(() => this.updateTimeEstimate(), 150);
@@ -3108,6 +3217,7 @@
 
         objectToSVG(o) {
             const rt = this.rotAttr(o);
+            if (o.type === 'vector') return this.vectorToSVG(o, rt);
 
             if (o.type === 'image') {
                 const imgHref = o.engraveMode === 'grayscale' ? (o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
@@ -3199,7 +3309,9 @@
         }
 
         updateStatus() {
-            this.dom.statusBed.textContent = `${fmt(this.bed.x)} × ${fmt(this.bed.y)} mm`;
+            this.dom.statusBed.textContent = this.board
+                ? `Board ${fmt(this.board.x)} × ${fmt(this.board.y)} mm · laser ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm`
+                : `${fmt(this.bed.x)} × ${fmt(this.bed.y)} mm`;
             this.dom.statusZoom.textContent = `${Math.round(this.scale * 100)}%`;
         }
 
@@ -3217,6 +3329,7 @@
                 case 'text': return `<svg ${attrs}><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`;
                 case 'polyline': return `<svg ${attrs}><polyline points="3 21 9 3 15 21 21 9"/></svg>`;
                 case 'image': return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
+                case 'vector': return `<svg ${attrs}><path d="M4 20c4-1 6-6 8-10s4-6 8-6"/><circle cx="4" cy="20" r="1.5"/><circle cx="20" cy="4" r="1.5"/></svg>`;
                 default: return `<svg ${attrs}><circle cx="12" cy="12" r="3"/></svg>`;
             }
         }
@@ -3462,7 +3575,11 @@
         }
 
         applyCommand(cmd, reverse) {
-            const type = reverse ? this.invertType(cmd.type) : cmd.type;
+            // add/delete/outline branches perform the recorded action, while the
+            // move/resize/property/preset branches restore the OLD values (their
+            // un* twins apply the new ones), so those flip the other way.
+            const restoring = ['move', 'resize', 'property', 'preset'].includes(cmd.type);
+            const type = restoring === !!reverse ? cmd.type : this.invertType(cmd.type);
             if (type === 'outline') {
                 if (reverse) {
                     const ids = new Set(cmd.objects.map(o => o.id));
@@ -3650,6 +3767,607 @@
         }
 
         // ---------- ALIGN ----------
+
+        // ---------- SVG (VECTOR) OBJECTS ----------
+
+        async importSvgFiles(files) {
+            let placed = 0;
+            for (const file of files) {
+                let parsed;
+                try {
+                    parsed = V.parseSvgText(await file.text());
+                } catch (err) {
+                    alert(`${file.name}: ${err.message || 'could not read this SVG.'}`);
+                    continue;
+                }
+                if (!parsed.layers.length || !parsed.box) {
+                    alert(`${file.name} has no shapes the laser can use.${parsed.warnings.length ? '\n\n' + parsed.warnings.join('\n') : ''}`);
+                    continue;
+                }
+                const box = parsed.box;
+                const shift = r => r.map((v, i) => Math.round((i % 2 ? v - box.y : v - box.x) * 1000) / 1000);
+                const layers = parsed.layers.map(L => ({
+                    kind: L.kind, color: L.color,
+                    shapes: L.shapes.map(sh => ({ rule: sh.rule, rings: sh.rings.map(shift) }))
+                }));
+                const geo = parsed.geomBox || box;
+                const stem = file.name.replace(/\.svg$/i, '');
+                let name = stem, n = 2;
+                while (this.objects.some(o => o.name === name)) name = `${stem} ${n++}`;
+                this.addObject({
+                    type: 'vector', name, fileName: file.name,
+                    x: (this.bed.x - box.w) / 2 + placed * 10,
+                    y: (this.bed.y - box.h) / 2 + placed * 10,
+                    width: box.w, height: box.h, natW: box.w, natH: box.h,
+                    geomBox: { x: geo.x - box.x, y: geo.y - box.y, w: geo.w, h: geo.h },
+                    layers, ops: layers.map(L => defaultVectorOp(L.kind, L.color)),
+                    warnings: parsed.warnings, mode: 'cut', power: 1, speed: 1
+                });
+                placed++;
+            }
+            if (placed) {
+                this.propTab = 'laser';
+                this.updatePropertiesPanel();
+            }
+        }
+
+        // The panel, time estimate and export filters read obj.power/speed/mode:
+        // keep them in step with the per-colour settings.
+        syncVectorPower(obj) {
+            const on = (obj.ops || []).filter(o => o.op !== 'off' && o.power > 0 && o.speed > 0);
+            obj.power = on.length ? Math.max(...on.map(o => o.power)) : 0;
+            obj.speed = on.length ? Math.max(...on.map(o => o.speed)) : 0;
+            obj.mode = on.length && on.every(o => o.op === 'fill') ? 'engrave' : 'cut';
+        }
+
+        vectorLayersHTML(obj) {
+            const rows = obj.layers.map((L, i) => {
+                const op = obj.ops[i] || defaultVectorOp(L.kind, L.color);
+                const count = L.shapes.reduce((n, s) => n + s.rings.length, 0);
+                const choices = L.kind === 'fill' ? [['fill', 'Fill'], ['line', 'Outline'], ['off', 'Off']] : [['line', 'Line'], ['off', 'Off']];
+                const presetMode = op.op === 'fill' ? 'engrave' : 'cut';
+                const presetOpts = '<option value="">Custom</option>' + (this.presets[presetMode] || []).map((p, k) =>
+                    `<option value="${presetMode}:${k}"${op.presetName === p.name ? ' selected' : ''}>${escapeHtml(p.name)}</option>`).join('');
+                return `
+                <div class="vec-layer${op.op === 'off' ? ' off' : ''}">
+                    <div class="vec-layer-head">
+                        <span class="vec-swatch" style="background:${L.color}"></span>
+                        <strong>${escapeHtml(colorName(L.color))} ${L.kind === 'fill' ? 'filled shapes' : 'lines'}</strong>
+                        <span class="vec-count" title="Shapes">${count}</span>
+                    </div>
+                    <div class="prop-mode-toggle">${choices.map(([v, t]) =>
+                        `<button class="prop-mode-btn${op.op === v ? ' active' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
+                    ${op.op === 'off' ? '' : `
+                    <div class="prop-row"><label>Preset</label><select data-vl="${i}" data-vk="preset">${presetOpts}</select></div>
+                    <div class="vec-grid">
+                        <div class="prop-row"><label>Power (%)</label><input type="number" min="0" max="100" step="0.1" data-vl="${i}" data-vk="power" value="${fmt(op.power)}"></div>
+                        <div class="prop-row"><label>Speed (mm/min)</label><input type="number" min="1" step="1" data-vl="${i}" data-vk="speed" value="${fmt(op.speed)}"></div>
+                        <div class="prop-row"><label>Passes</label><input type="number" min="1" step="1" data-vl="${i}" data-vk="passes" value="${op.passes || 1}"></div>
+                        ${op.op === 'fill' ? `<div class="prop-row"><label>Line interval (mm)</label><input type="number" min="0.02" max="2" step="0.01" data-vl="${i}" data-vk="interval" value="${fmt(op.interval || 0.1)}"></div>` : ''}
+                    </div>`}
+                </div>`;
+            }).join('');
+            return `
+                <div class="prop-section">
+                    <p class="panel-hint">SVG colours don't store laser settings. Test on your own wood, then set each colour here. Runs fills first, then lines, with red lines last and inner shapes before outer ones.</p>
+                    ${rows}
+                </div>`;
+        }
+
+        onVectorLayerInput(obj, el) {
+            const i = Number(el.dataset.vl), key = el.dataset.vk;
+            if (!obj.ops[i]) return;
+            if (key === 'preset') {
+                if (!el.value) { this.setVectorOps(obj, i, { presetName: '' }, true); return; }
+                const [mode, idx] = el.value.split(':');
+                const p = (this.presets[mode] || [])[Number(idx)];
+                if (p) this.setVectorOps(obj, i, { presetName: p.name, power: p.power, speed: p.speed, passes: p.passes || 1 });
+                return;
+            }
+            const val = parseFloat(el.value);
+            if (!isFinite(val)) return;
+            const clamp = { power: [0, 100], speed: [1, 100000], passes: [1, 100], interval: [0.02, 2] }[key];
+            if (!clamp) return;
+            let v = Math.max(clamp[0], Math.min(clamp[1], val));
+            if (key === 'passes') v = Math.floor(v);
+            this.setVectorOps(obj, i, { [key]: v, presetName: '' }, true);
+        }
+
+        setVectorOps(obj, i, patch, keepPanel) {
+            const oldVal = obj.ops;
+            const ops = obj.ops.map(o => ({ ...o }));
+            Object.assign(ops[i], patch);
+            obj.ops = ops;
+            this.pushUndo({ type: 'property', objId: obj.id, prop: 'ops', oldVal, newVal: ops });
+            this.syncVectorPower(obj);
+            if (!keepPanel) this.updatePropertiesPanel();
+            this.renderObjects();
+            this.renderSelection();
+        }
+
+        // Path data for one colour layer, grouped by fill rule. Layers never change
+        // after import, so the strings are cached per layer object.
+        vectorPaths(L) {
+            if (!this.vectorPathCache) this.vectorPathCache = new WeakMap();
+            let cached = this.vectorPathCache.get(L);
+            if (cached) return cached;
+            const groups = new Map();
+            for (const sh of L.shapes) {
+                const rule = L.kind === 'fill' ? sh.rule : 'nonzero';
+                let d = groups.get(rule) || '';
+                for (const r of sh.rings) {
+                    let s = 'M' + r[0] + ' ' + r[1];
+                    for (let k = 2; k < r.length; k += 2) s += 'L' + r[k] + ' ' + r[k + 1];
+                    d += s + (L.kind === 'fill' ? 'Z' : '');
+                }
+                groups.set(rule, d);
+            }
+            cached = Array.from(groups.entries());
+            this.vectorPathCache.set(L, cached);
+            return cached;
+        }
+
+        vectorToSVG(o, rt) {
+            const sx = o.width / o.natW, sy = o.height / o.natH;
+            const isSel = o.id === this.selectedId;
+            let inner = `<rect x="0" y="0" width="${fmt(o.natW)}" height="${fmt(o.natH)}" fill="#efe2c8" fill-opacity="0.92" stroke="${isSel ? '#ffffff' : 'rgba(255,255,255,0.35)'}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+            o.layers.forEach((L, i) => {
+                const op = (o.ops && o.ops[i]) || {};
+                if (op.op === 'off') return;
+                for (const [rule, d] of this.vectorPaths(L)) {
+                    inner += op.op === 'fill'
+                        ? `<path d="${d}" fill="${L.color}" fill-rule="${rule}" stroke="none"/>`
+                        : `<path d="${d}" fill="none" stroke="${L.color === '#ffffff' ? '#999999' : L.color}" stroke-width="1.2" vector-effect="non-scaling-stroke"/>`;
+                }
+            });
+            return `<g class="cad-object"${rt} data-id="${o.id}"><g transform="translate(${fmt(o.x)} ${fmt(o.y)}) scale(${sx} ${sy})">${inner}</g></g>`;
+        }
+
+        // Fills first, then lines, red (cut) lines last.
+        vectorOrder(obj) {
+            const idx = obj.layers.map((_, i) => i).filter(i => {
+                const op = obj.ops[i];
+                return op && op.op !== 'off' && op.power > 0 && op.speed > 0;
+            });
+            const rank = i => obj.ops[i].op === 'fill' ? 0 : obj.layers[i].color === '#ff0000' ? 2 : 1;
+            return idx.sort((a, b) => rank(a) - rank(b) || a - b);
+        }
+
+        vectorClosedRings(L) {
+            const rings = [];
+            for (const sh of L.shapes) for (const r of sh.rings) {
+                const closed = L.kind === 'fill' && (r[0] !== r[r.length - 2] || r[1] !== r[r.length - 1]);
+                rings.push(closed ? r.concat([r[0], r[1]]) : r);
+            }
+            return rings.sort((a, b) => V.ringArea(a) - V.ringArea(b));
+        }
+
+        generateVectorMoves(obj) {
+            const lines = [];
+            const sx = obj.width / obj.natW, sy = obj.height / obj.natH;
+            const local = (px, py) => [obj.x + px * sx, obj.y + py * sy];
+            const P = (lx, ly) => this.mp(obj, lx, ly);
+            const g = (cmd, p, rest) => `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${rest || ''}`;
+            const inBed = p => p.x >= -1e-6 && p.y >= -1e-6 && p.x <= this.bed.x + 1e-6 && p.y <= this.bed.y + 1e-6;
+            for (const i of this.vectorOrder(obj)) {
+                const L = obj.layers[i], op = obj.ops[i];
+                const S = Math.round(op.power * 10), F = fmt(op.speed);
+                const passes = Math.max(1, Math.floor(op.passes || 1));
+                lines.push(`; ${colorName(L.color)} ${L.kind === 'fill' ? 'fill' : 'lines'}: ${op.op === 'fill' ? 'fill' : 'line'} ${fmt(op.power)}% ${fmt(op.speed)} mm/min, ${passes} pass${passes === 1 ? '' : 'es'}`);
+                if (op.op === 'fill') {
+                    const rows = V.scanFill(L.shapes, local, op.interval || 0.1);
+                    for (let pass = 0; pass < passes; pass++) {
+                        rows.forEach((row, ri) => {
+                            const fwd = ri % 2 === 0, dir = fwd ? 1 : -1;
+                            const spans = fwd ? row.spans : row.spans.map(s => [s[1], s[0]]).reverse();
+                            for (let k = 0; k < spans.length;) {
+                                let j = k;
+                                while (j + 1 < spans.length && Math.abs(spans[j + 1][0] - spans[j][1]) <= 3) j++;
+                                const a = spans[k][0], b = spans[j][1];
+                                const leadIn = P(a - dir, row.y), leadOut = P(b + dir, row.y);
+                                if (inBed(leadIn)) {
+                                    lines.push(g('G0', leadIn, ' S0'));
+                                    lines.push(g('G1', P(a, row.y), ` S0 F${F}`));
+                                } else {
+                                    lines.push(g('G0', P(a, row.y), ' S0'));
+                                }
+                                for (let m = k; m <= j; m++) {
+                                    if (m > k) lines.push(g('G1', P(spans[m][0], row.y), ` S0 F${F}`));
+                                    lines.push(g('G1', P(spans[m][1], row.y), ` S${S} F${F}`));
+                                }
+                                if (inBed(leadOut)) lines.push(g('G1', leadOut, ` S0 F${F}`));
+                                k = j + 1;
+                            }
+                        });
+                    }
+                } else {
+                    const rings = this.vectorClosedRings(L);
+                    for (let pass = 0; pass < passes; pass++) {
+                        for (const r of rings) {
+                            const pts = [];
+                            for (let k = 0; k < r.length; k += 2) pts.push(P(...local(r[k], r[k + 1])));
+                            lines.push(g('G0', pts[0], ' S0'));
+                            for (let k = 1; k < pts.length; k++) lines.push(g('G1', pts[k], ` S${S} F${F}`));
+                        }
+                    }
+                }
+            }
+            return lines;
+        }
+
+        estimateVectorSeconds(obj) {
+            if (!this.vectorTimeCache) this.vectorTimeCache = new WeakMap();
+            const key = JSON.stringify([obj.width, obj.height, obj.ops]);
+            const cached = this.vectorTimeCache.get(obj);
+            if (cached && cached.key === key) return cached.value;
+            const sx = obj.width / obj.natW, sy = obj.height / obj.natH;
+            const local = (px, py) => [px * sx, py * sy];
+            let seconds = 0;
+            for (const i of this.vectorOrder(obj)) {
+                const L = obj.layers[i], op = obj.ops[i];
+                let dist = 0;
+                if (op.op === 'fill') {
+                    for (const row of V.scanFill(L.shapes, local, op.interval || 0.1)) {
+                        // Mirrors generateVectorMoves: gaps over 3 mm are rapid moves, each run adds 2 mm of run-up.
+                        row.spans.forEach((sp, k) => {
+                            const gap = k ? sp[0] - row.spans[k - 1][1] : Infinity;
+                            dist += sp[1] - sp[0] + (gap > 3 ? 2 : gap);
+                        });
+                    }
+                } else {
+                    for (const r of this.vectorClosedRings(L)) dist += V.ringLength(r) * (sx + sy) / 2;
+                }
+                seconds += dist / op.speed * 60 * Math.max(1, Math.floor(op.passes || 1));
+            }
+            this.vectorTimeCache.set(obj, { key, value: seconds });
+            return seconds;
+        }
+
+        // ---------- LARGE BOARD (POSITIONS + ALIGNMENT HOLES) ----------
+
+        setBoardMode(on) {
+            const j = this.boardJob;
+            j.active = !!on;
+            saveBoardJob(j);
+            this.board = on ? { x: j.w, y: j.h } : null;
+            this.boardMeasured = {};
+            this.boardPlan = null;
+            this.applyCanvasSize();
+            this.markDirty();
+        }
+
+        // Footprints of everything on the board, in board coordinates. Imported SVGs
+        // use their drawn shapes, not the file's page, so margins don't block holes.
+        boardItems() {
+            return this.objects.filter(o => o.visible !== false).map(o => {
+                if (o.type === 'vector' && o.geomBox) {
+                    const sx = o.width / o.natW, sy = o.height / o.natH, g = o.geomBox;
+                    const pts = [[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]]
+                        .map(([px, py]) => this.toWorld(o, o.x + px * sx, o.y + py * sy));
+                    const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+                    return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+                }
+                const b = this.rotatedBBox(o);
+                return { x: b.x, y: b.y, w: b.w, h: b.h };
+            }).filter(b => b.w > 0 || b.h > 0);
+        }
+
+        computeBoardPlan() {
+            if (!this.board) return null;
+            const j = this.boardJob;
+            return V.planBoard({
+                board: { w: this.board.x, h: this.board.y }, laser: { w: this.laser.x, h: this.laser.y },
+                items: this.boardItems(), marginX: j.marginX, marginY: 1.5, holeD: j.holeD, gap: j.gap, edge: j.edge
+            });
+        }
+
+        scheduleBoardPlan() {
+            clearTimeout(this.boardPlanTimer);
+            if (!this.board) {
+                this.boardPlan = null;
+                this.renderBoardLayer();
+                return;
+            }
+            this.boardPlanTimer = setTimeout(() => {
+                const before = JSON.stringify(this.boardPlan && this.boardPlan.tiles.map(t => [t.rect, t.win]));
+                this.boardPlan = this.computeBoardPlan();
+                this.renderBoardLayer();
+                const after = JSON.stringify(this.boardPlan && this.boardPlan.tiles.map(t => [t.rect, t.win]));
+                if (before !== after) this.boardMeasured = {};
+                if (!this.dom.boardModal.classList.contains('hidden')) this.renderBoardDialog();
+            }, 250);
+        }
+
+        renderBoardLayer() {
+            const layer = this.dom.boardLayer;
+            if (!layer) return;
+            const p = this.boardPlan;
+            if (!this.board || !p || !p.tiles.length) { layer.innerHTML = ''; return; }
+            const ns = 'vector-effect="non-scaling-stroke"';
+            const font = Math.max(6, Math.min(this.board.x, this.board.y) / 40);
+            let svg = '';
+            const focus = p.tiles.find(t => t.n === this.boardFocus);
+            if (focus) {
+                svg += `<rect x="${fmt(focus.win.x)}" y="${fmt(focus.win.y)}" width="${fmt(focus.win.w)}" height="${fmt(focus.win.h)}" fill="rgba(212,168,83,0.08)" stroke="#d4a853" stroke-width="1.5" stroke-dasharray="2 3" ${ns}/>`;
+            }
+            for (const t of p.tiles) {
+                const r = t.rect;
+                svg += `<rect x="${fmt(r.x)}" y="${fmt(r.y)}" width="${fmt(r.w)}" height="${fmt(r.h)}" fill="none" stroke="#60a5fa" stroke-width="1.5" stroke-dasharray="6 4" ${ns}/>`;
+                svg += `<text x="${fmt(r.x + r.w / 2)}" y="${fmt(r.y + r.h / 2)}" font-size="${fmt(font * 2)}" text-anchor="middle" dominant-baseline="middle" fill="rgba(96,165,250,0.55)" font-family="sans-serif" font-weight="700">${t.n}</text>`;
+            }
+            for (const h of p.holes) {
+                svg += `<circle cx="${fmt(h.x)}" cy="${fmt(h.y)}" r="${fmt(h.r)}" fill="rgba(244,114,182,0.3)" stroke="#f472b6" stroke-width="1.5" ${ns}/>`;
+                svg += `<path d="M${fmt(h.x - h.r * 2.5)} ${fmt(h.y)}H${fmt(h.x + h.r * 2.5)}M${fmt(h.x)} ${fmt(h.y - h.r * 2.5)}V${fmt(h.y + h.r * 2.5)}" stroke="#f472b6" stroke-width="1" ${ns}/>`;
+                svg += `<text x="${fmt(h.x + h.r * 2 + 1)}" y="${fmt(h.y - h.r * 2 - 1)}" font-size="${fmt(font)}" fill="#f472b6" font-family="sans-serif" font-weight="700">${h.label}</text>`;
+            }
+            layer.innerHTML = svg;
+        }
+
+        openBoardDialog() {
+            this.dom.boardModal.classList.remove('hidden');
+            this.boardPlan = this.computeBoardPlan();
+            this.renderBoardLayer();
+            this.renderBoardDialog();
+        }
+
+        closeBoardDialog() {
+            this.dom.boardModal.classList.add('hidden');
+            this.boardFocus = null;
+            this.renderBoardLayer();
+        }
+
+        boardCorrection(tile) {
+            const m = this.boardMeasured[tile.n];
+            if (!m || tile.alignHoles.length < 2) return null;
+            const vals = [m.ax, m.ay, m.bx, m.by];
+            if (!vals.every(v => Number.isFinite(v))) return null;
+            const laser = { w: this.laser.x, h: this.laser.y };
+            const [A, B] = tile.alignHoles;
+            return V.correction(V.toMachine(tile, laser, A.x, A.y), V.toMachine(tile, laser, B.x, B.y), [m.ax, m.ay], [m.bx, m.by]);
+        }
+
+        correctionText(tile) {
+            const c = this.boardCorrection(tile);
+            if (!c) return 'Optional. Leave empty if you lined the laser up by eye with the alignment check.';
+            const warn = Math.abs(c.spacingError) > 1
+                ? ` Warning: the measured holes are ${fmt(Math.abs(c.spacingError))} mm ${c.spacingError > 0 ? 'further apart' : 'closer together'} than planned — check you measured the right holes.`
+                : '';
+            return `Downloads for this position will be turned ${fmt(Math.abs(c.angle))}° ${c.angle >= 0 ? 'anticlockwise' : 'clockwise'} and shifted onto the measured holes.${warn}`;
+        }
+
+        renderBoardDialog() {
+            const j = this.boardJob;
+            const num = (key, label, attrs) => `<div class="prop-row"><label>${label}</label><input type="number" data-bj="${key}" value="${fmt(j[key])}" ${attrs || 'min="0" step="0.1"'}></div>`;
+            let html = `
+                <section class="board-section">
+                    <p class="panel-hint">Lay parts out on a piece of wood bigger than your laser. The job is split into laser-sized positions. Between positions you move the laser (or the wood), then line it up on alignment holes cut in spare wood outside your parts.</p>
+                    <div class="board-grid">
+                        ${num('w', 'Board width (mm)', 'min="1" step="0.1"')}
+                        ${num('h', 'Board length (mm)', 'min="1" step="0.1"')}
+                    </div>
+                    <p class="panel-hint">Laser work area: ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm. 4 ft × 2 ft is 1219.2 × 609.6 mm.</p>
+                    <button class="prop-mode-btn${this.board ? '' : ' active'}" data-board-act="toggle">${this.board ? 'Back to the laser work area only' : 'Use this board'}</button>
+                </section>`;
+            if (this.board) {
+                const p = this.boardPlan || this.computeBoardPlan();
+                const laser = { w: this.laser.x, h: this.laser.y };
+                html += `
+                <section class="board-section">
+                    <h3>Alignment holes</h3>
+                    <div class="board-grid">
+                        ${num('holeD', 'Hole size (mm)', 'min="1" max="20" step="0.1"')}
+                        ${num('gap', 'Gap from parts (mm)', 'min="1" step="0.5"')}
+                        ${num('holePower', 'Hole power (%)', 'min="0" max="100" step="1"')}
+                        ${num('holeSpeed', 'Hole speed (mm/min)', 'min="1" step="10"')}
+                        ${num('holePasses', 'Hole passes', 'min="1" max="50" step="1"')}
+                        ${num('checkPower', 'Check beam power (%)', 'min="0" max="10" step="0.1"')}
+                        ${num('checkSpeed', 'Check speed (mm/min)', 'min="1" step="10"')}
+                        ${num('marginX', 'Run-up room (mm)', 'min="2" max="40" step="0.5"')}
+                    </div>
+                    <p class="panel-hint">Set the hole power, speed and passes to cut through your wood (use your cut test). The check beam traces circles at very low power so you can see where the laser thinks the holes are. Wear laser goggles and never look at the beam without them.</p>
+                </section>
+                <section class="board-section">
+                    <h3>Positions${p && p.tiles.length ? ` (${p.tiles.length})` : ''}</h3>
+                    ${(p ? p.warnings : []).map(w => `<p class="board-warning">${escapeHtml(w)}</p>`).join('')}
+                    <ol class="board-positions">`;
+                for (const t of (p ? p.tiles : [])) {
+                    const fromLeft = t.win.x, fromBottom = this.board.y - (t.win.y + t.win.h);
+                    const m = this.boardMeasured[t.n] || {};
+                    const exp = t.alignHoles.map(h => V.toMachine(t, laser, h.x, h.y));
+                    html += `
+                        <li class="board-position${this.boardFocus === t.n ? ' focus' : ''}" data-board-focus="${t.n}">
+                            <div class="board-position-head"><strong>${t.n} · ${escapeHtml(t.name)}</strong>
+                                <button class="prop-mode-btn" data-board-act="show" data-n="${t.n}">Show work area</button></div>
+                            <p>Put the laser so the front-left corner of its work area is <b>${fmt(fromLeft)} mm</b> from the board's left edge and <b>${fmt(fromBottom)} mm</b> from its bottom edge (as drawn).${fromLeft < 0 || fromBottom < 0 ? ' The work area hangs over the board edge here: keep the laser level (put spacers as thick as the board under any feet that are off the wood).' : ''}</p>
+                            ${t.alignHoles.length ? `
+                            <p>Before cutting, line up on holes <b>${t.alignHoles.map(h => h.label).join(' and ')}</b> (cut by position ${t.n - 1}). In laser coordinates they should be at ${exp.map((e, k) => `${t.alignHoles[k].label} X${fmt(e[0])} Y${fmt(e[1])}`).join(', ')}.</p>
+                            <button class="prop-mode-btn" data-board-act="check" data-n="${t.n}">Download alignment check</button>
+                            <details class="board-measure"${m.ax != null ? ' open' : ''}>
+                                <summary>Enter measured hole positions</summary>
+                                <p class="panel-hint">Jog the laser's weak beam to the centre of each hole and copy the X/Y your laser software shows.</p>
+                                <div class="board-grid board-grid-4">
+                                    ${['ax', 'ay', 'bx', 'by'].map((k, ki) => `<div class="prop-row"><label>${t.alignHoles[ki < 2 ? 0 : 1].label} ${k[1].toUpperCase()}</label><input type="number" step="0.01" data-meas="${t.n}:${k}" value="${m[k] != null ? fmt(m[k]) : ''}"></div>`).join('')}
+                                </div>
+                                <p class="panel-hint" data-meas-status="${t.n}">${escapeHtml(this.correctionText(t))}</p>
+                            </details>` : (t.n === 1 ? '<p>First position: nothing to line up yet.</p>' : '<p class="board-warning">No alignment holes for this position.</p>')}
+                            ${t.cutHoles.length ? `<p>Also cuts holes <b>${t.cutHoles.map(h => h.label).join(' and ')}</b> for position ${t.n + 1}. Don't move the wood or the laser until they are cut.</p>` : ''}
+                            <button class="prop-mode-btn active" data-board-act="tile" data-n="${t.n}">Download position ${t.n} G-code</button>
+                        </li>`;
+                }
+                html += `
+                    </ol>
+                    <p class="panel-hint" id="board-status" role="status"></p>
+                </section>
+                <section class="board-section">
+                    <h3>How to run it</h3>
+                    <ol class="board-steps">
+                        <li>Clamp the wood flat so it can't move during the job. If you move the wood instead of the laser, the wood moves; the laser must not.</li>
+                        <li>Position 1: place the laser as shown, focus, run its file. It burns its part and cuts the holes for position 2.</li>
+                        <li>Move the laser to the next position. Run that position's alignment check: it traces faint circles where the holes should be. Nudge the laser until the circles sit exactly in the holes (or enter the measured hole positions, which corrects the file instead).</li>
+                        <li>Run the position's G-code. Repeat for every position in order.</li>
+                        <li>Seams are where positions meet. Keep the same settings and focus height for every position.</li>
+                    </ol>
+                </section>`;
+            }
+            this.dom.boardBody.innerHTML = html;
+        }
+
+        onBoardInput(e) {
+            const el = e.target;
+            if (el.dataset.meas) {
+                const [n, k] = el.dataset.meas.split(':');
+                const m = this.boardMeasured[n] = this.boardMeasured[n] || {};
+                const v = parseFloat(el.value);
+                m[k] = Number.isFinite(v) ? v : null;
+                const tile = this.boardPlan && this.boardPlan.tiles.find(t => t.n === Number(n));
+                const status = this.dom.boardBody.querySelector(`[data-meas-status="${n}"]`);
+                if (tile && status) status.textContent = this.correctionText(tile);
+                return;
+            }
+            const key = el.dataset.bj;
+            if (!key) return;
+            const v = parseFloat(el.value);
+            if (!Number.isFinite(v) || v < 0) { el.value = fmt(this.boardJob[key]); return; }
+            this.boardJob[key] = key === 'holePasses' ? Math.max(1, Math.round(v)) : v;
+            saveBoardJob(this.boardJob);
+            if ((key === 'w' || key === 'h') && this.board) {
+                this.board = { x: this.boardJob.w, y: this.boardJob.h };
+                this.applyCanvasSize();
+                this.markDirty();
+            }
+            this.boardPlan = this.computeBoardPlan();
+            this.renderBoardLayer();
+            this.renderBoardDialog();
+        }
+
+        onBoardClick(e) {
+            const btn = e.target.closest('[data-board-act]');
+            if (!btn) return;
+            const act = btn.dataset.boardAct, n = Number(btn.dataset.n);
+            if (act === 'toggle') {
+                this.setBoardMode(!this.board);
+                this.boardPlan = this.computeBoardPlan();
+                this.renderBoardLayer();
+                this.renderBoardDialog();
+            } else if (act === 'show') {
+                this.boardFocus = this.boardFocus === n ? null : n;
+                this.renderBoardLayer();
+                this.dom.boardBody.querySelectorAll('.board-position').forEach(li =>
+                    li.classList.toggle('focus', Number(li.dataset.boardFocus) === this.boardFocus));
+            } else if (act === 'tile' || act === 'check') {
+                this.downloadBoardFile(act, n, btn);
+            }
+        }
+
+        async downloadBoardFile(kind, n, btn) {
+            const status = document.getElementById('board-status');
+            const plan = this.computeBoardPlan();
+            const tile = plan && plan.tiles.find(t => t.n === n);
+            if (!tile) return;
+            btn.disabled = true;
+            if (status) status.textContent = `Preparing position ${n}…`;
+            try {
+                const out = kind === 'check' ? this.boardCheckGcode(plan, tile) : await this.boardTileGcode(plan, tile);
+                const name = kind === 'check' ? `board-position-${n}-alignment-check.gc` : `board-position-${n}-of-${plan.tiles.length}.gc`;
+                this.downloadGC(out.text, name);
+                if (status) status.textContent = out.warning || `Downloaded ${name}.`;
+                if (out.warning) alert(out.warning);
+            } catch (err) {
+                if (status) status.textContent = err.message || 'Could not prepare this position.';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        // Laser coordinates for one position, with any measured correction, plus
+        // a check that every move stays inside the laser's work area.
+        boardWriter(tile) {
+            const laser = { w: this.laser.x, h: this.laser.y };
+            const corr = this.boardCorrection(tile);
+            const box = { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
+            const pt = (x, y) => {
+                let p = V.toMachine(tile, laser, x, y);
+                if (corr) p = corr.map(p[0], p[1]);
+                box.x1 = Math.min(box.x1, p[0]); box.x2 = Math.max(box.x2, p[0]);
+                box.y1 = Math.min(box.y1, p[1]); box.y2 = Math.max(box.y2, p[1]);
+                return `X${fmt(p[0])} Y${fmt(p[1])}`;
+            };
+            const outside = () => box.x1 < -0.01 || box.y1 < -0.01 || box.x2 > laser.w + 0.01 || box.y2 > laser.h + 0.01;
+            const header = [
+                `; Board ${fmt(this.board.x)} x ${fmt(this.board.y)} mm, laser work area ${fmt(laser.w)} x ${fmt(laser.h)} mm`,
+                `; Work area front-left corner: ${fmt(tile.win.x)} mm from the board's left edge, ${fmt(this.board.y - tile.win.y - tile.win.h)} mm from its bottom edge`
+            ];
+            if (corr) header.push(`; Corrected from measured holes: turned ${fmt(corr.angle)} deg`);
+            return { pt, outside, box, corr, header };
+        }
+
+        async boardTileGcode(plan, tile) {
+            const valid = this.objects.filter(o => o.visible !== false && o.power > 0 && o.speed > 0);
+            if (!valid.length) throw new Error('Nothing to export: give your shapes laser power and speed first.');
+            const runs = [];
+            this.noArcs = true;
+            try {
+                for (const obj of valid) {
+                    const body = await this.generateObjectMoves(obj);
+                    runs.push(...V.movesToRuns(body, (mx, my) => [mx, this.bed.y - my]));
+                }
+            } finally {
+                this.noArcs = false;
+            }
+            const mine = V.splitRuns(runs, plan, { marginX: this.boardJob.marginX, marginY: 1.5 })[tile.n - 1];
+            const j = this.boardJob;
+            const w = this.boardWriter(tile);
+            const out = [`; LaserEngraving board job: position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
+                tile.alignHoles.length ? `; Line up on holes ${tile.alignHoles.map(h => h.label).join(' and ')} before running this file` : '; First position',
+                'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8'];
+            if (tile.cutHoles.length) {
+                out.push(`; Alignment holes ${tile.cutHoles.map(h => h.label).join(', ')} for position ${tile.n + 1}: ${fmt(j.holePower)}% ${fmt(j.holeSpeed)} mm/min, ${j.holePasses} passes`);
+                for (const h of tile.cutHoles) {
+                    const pts = V.circlePoints(h.x, h.y, h.r, 48);
+                    for (let pass = 0; pass < j.holePasses; pass++) {
+                        out.push(`G0 ${w.pt(...pts[0])} S0`);
+                        for (let k = 1; k < pts.length; k++) out.push(`G1 ${w.pt(...pts[k])} S${Math.round(j.holePower * 10)} F${fmt(j.holeSpeed)}`);
+                    }
+                }
+            }
+            out.push('; Design');
+            let cx = NaN, cy = NaN;
+            for (const run of mine) {
+                for (const s of run.segs) {
+                    if (Math.abs(s.x0 - cx) > 1e-6 || Math.abs(s.y0 - cy) > 1e-6) out.push(`G0 ${w.pt(s.x0, s.y0)} S0`);
+                    out.push(`G1 ${w.pt(s.x1, s.y1)} S${Math.round(s.s)} F${fmt(s.f)}`);
+                    cx = s.x1; cy = s.y1;
+                }
+            }
+            out.push('M5', 'M9', 'G0 X0 Y0');
+            let warning = '';
+            if (!mine.length && !tile.cutHoles.length) warning = `Position ${tile.n} has nothing to burn.`;
+            if (w.outside()) {
+                warning = `Position ${tile.n} goes outside the laser's work area (X ${fmt(w.box.x1)} to ${fmt(w.box.x2)}, Y ${fmt(w.box.y1)} to ${fmt(w.box.y2)}). ${w.corr ? 'The measured holes are too far from where they were planned: move the laser closer to the planned spot and measure again.' : 'Check the board and laser sizes.'}`;
+                out.unshift(`; WARNING: ${warning}`);
+            }
+            return { text: out.join('\n'), warning };
+        }
+
+        boardCheckGcode(plan, tile) {
+            const j = this.boardJob;
+            const w = this.boardWriter(tile);
+            const out = [`; LaserEngraving board job: alignment check for position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
+                `; Traces circles at ${fmt(j.checkPower)}% where holes ${tile.alignHoles.map(h => h.label).join(' and ')} should be, then parks over ${tile.alignHoles[0].label}.`,
+                '; Move the laser until the circles sit exactly in the holes, or enter the measured hole positions in the board dialog.',
+                'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3'];
+            for (let loop = 0; loop < 3; loop++) {
+                for (const h of tile.alignHoles) {
+                    const pts = V.circlePoints(h.x, h.y, h.r, 36);
+                    out.push(`G0 ${w.pt(...pts[0])} S0`);
+                    for (let k = 1; k < pts.length; k++) out.push(`G1 ${w.pt(...pts[k])} S${Math.round(j.checkPower * 10)} F${fmt(j.checkSpeed)}`);
+                }
+            }
+            const a = tile.alignHoles[0];
+            out.push('M5', `G0 ${w.pt(a.x, a.y)}`);
+            const warning = w.outside() ? 'The alignment check goes outside the laser work area: move the laser closer to the planned spot.' : '';
+            return { text: out.join('\n'), warning };
+        }
 
         alignObject(align) {
             const obj = this.objects.find(o => o.id === this.selectedId);

@@ -1,0 +1,133 @@
+// Run with: node --test laser-engraving/vector.test.cjs
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const V = require('./vector.js');
+
+const close = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) <= eps, `${a} != ${b}`);
+
+test('path data handles relative commands, arcs with packed flags and transforms', () => {
+    const [sq] = V.pathToSubpaths('m10 10 h10 v10 h-10 z', [1, 0, 0, 1, 5, 0]);
+    assert.equal(sq.closed, true);
+    assert.deepEqual(sq.pts, [15, 10, 25, 10, 25, 20, 15, 20]);
+    const [circle] = V.pathToSubpaths('M10 0a10 10 0 1 1-20 0a10 10 0 1 1 20 0z', null, 0.01);
+    for (let i = 0; i < circle.pts.length; i += 2) close(Math.hypot(circle.pts[i], circle.pts[i + 1]), 10, 0.02);
+    const packed = V.pathToSubpaths('M0 0a5 5 0 0010 0', null, 0.01)[0].pts;
+    close(packed[packed.length - 2], 10);
+    const m = V.parseTransform('translate(10 20) scale(2)');
+    assert.deepEqual(V.pathToSubpaths('M1 1L2 2', m)[0].pts, [12, 22, 14, 24]);
+});
+
+test('lengths convert to millimetres', () => {
+    close(V.lengthToMM('317.5mm'), 317.5);
+    close(V.lengthToMM('1in'), 25.4);
+    close(V.lengthToMM('96'), 25.4);
+    assert.equal(V.normColor('#F80'), '#ff8800');
+    assert.equal(V.normColor('none'), null);
+    assert.equal(V.normColor('rgb(255, 0, 0)'), '#ff0000');
+});
+
+test('scan fill follows even-odd holes and unions shapes that touch', () => {
+    const square = [0, 0, 10, 0, 10, 10, 0, 10];
+    const hole = [3, 3, 7, 3, 7, 7, 3, 7];
+    const rows = V.scanFill([{ rule: 'evenodd', rings: [square, hole] }], null, 1);
+    assert.equal(rows.length, 10);
+    assert.deepEqual(rows[5].spans, [[0, 3], [7, 10]]);
+    assert.deepEqual(rows[0].spans, [[0, 10]]);
+    // Same hole with nonzero and the same winding fills solid.
+    const solid = V.scanFill([{ rule: 'nonzero', rings: [square, hole] }], null, 1);
+    assert.deepEqual(solid[5].spans, [[0, 10]]);
+    // Two abutting shapes give one continuous span.
+    const right = [10, 0, 20, 0, 20, 10, 10, 10];
+    const joined = V.scanFill([{ rule: 'evenodd', rings: [square] }, { rule: 'evenodd', rings: [right] }], null, 1);
+    assert.deepEqual(joined[2].spans, [[0, 20]]);
+});
+
+test('runs split between positions keep every millimetre exactly once', () => {
+    const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser: { w: 400, h: 400 }, items: [{ x: 40, y: 100, w: 635, h: 406.4 }] });
+    assert.equal(plan.tiles.length, 4);
+    assert.deepEqual(plan.warnings, []);
+    // Every link has two holes, outside the design, inside both work areas.
+    for (const l of plan.links) {
+        assert.equal(l.holes.length, 2);
+        assert.ok(l.dist > 100);
+        for (const h of l.holes) {
+            const inside = h.x > 40 - 6 && h.x < 675 + 6 && h.y > 100 - 6 && h.y < 506.4 + 6;
+            assert.ok(!inside, `hole ${h.label} is on the part`);
+            for (const t of [plan.tiles[l.from - 1], plan.tiles[l.to - 1]]) {
+                assert.ok(h.x - h.r >= t.win.x && h.x + h.r <= t.win.x + t.win.w && h.y - h.r >= t.win.y && h.y + h.r <= t.win.y + t.win.h);
+            }
+        }
+    }
+    // A long row across the whole design, a small cut on the seam, and the outline.
+    const runs = [
+        { segs: [{ x0: 40, y0: 200, x1: 675, y1: 200, s: 500, f: 4000 }] },
+        { segs: [{ x0: 350, y0: 150, x1: 365, y1: 150, s: 1000, f: 300 }, { x0: 365, y0: 150, x1: 365, y1: 160, s: 1000, f: 300 }] },
+        { segs: [[40, 100, 675, 100], [675, 100, 675, 506.4], [675, 506.4, 40, 506.4], [40, 506.4, 40, 100]]
+            .map(([x0, y0, x1, y1]) => ({ x0, y0, x1, y1, s: 1000, f: 300 })) }
+    ];
+    const len = rs => rs.reduce((s, r) => s + r.segs.reduce((t, g) => t + (g.s > 0 ? Math.hypot(g.x1 - g.x0, g.y1 - g.y0) : 0), 0), 0);
+    const split = V.splitRuns(runs, plan, { marginX: 5, marginY: 1.5 });
+    close(split.reduce((s, rs) => s + len(rs), 0), len(runs), 1e-6);
+    // The small cut crosses the seam at x = 357.5 but fits one work area, so it stays whole.
+    const whole = split.filter(rs => rs.some(r => r.segs.some(g => g.f === 300 && g.y0 === 150)));
+    assert.equal(whole.length, 1);
+    // Every move of a position stays inside its laser work area.
+    split.forEach((rs, i) => {
+        const t = plan.tiles[i];
+        for (const r of rs) for (const g of r.segs) for (const [x, y] of [[g.x0, g.y0], [g.x1, g.y1]]) {
+            const [mx, my] = V.toMachine(t, plan.laser, x, y);
+            assert.ok(mx >= -1e-6 && mx <= 400 + 1e-6 && my >= -1e-6 && my <= 400 + 1e-6, `position ${t.n} leaves the work area`);
+        }
+    });
+});
+
+test('a design that fits the laser needs one position and no holes', () => {
+    const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser: { w: 400, h: 400 }, items: [{ x: 10, y: 10, w: 300, h: 200 }] });
+    assert.equal(plan.tiles.length, 1);
+    assert.equal(plan.holes.length, 0);
+});
+
+test('measured holes give the rotation and shift for a position', () => {
+    const th = 0.4 * Math.PI / 180;
+    const A = [12, 380], B = [140, 300];
+    const move = ([x, y]) => [3 + A[0] + Math.cos(th) * (x - A[0]) - Math.sin(th) * (y - A[1]), -2 + A[1] + Math.sin(th) * (x - A[0]) + Math.cos(th) * (y - A[1])];
+    const c = V.correction(A, B, move(A), move(B));
+    close(c.angle, 0.4, 1e-9);
+    close(c.spacingError, 0, 1e-9);
+    const p = c.map(200, 100), q = move([200, 100]);
+    close(p[0], q[0], 1e-9);
+    close(p[1], q[1], 1e-9);
+});
+
+test('G-code moves become runs in design coordinates', () => {
+    const runs = V.movesToRuns(['G0 X0 Y0', 'G1 X10 S0 F100', 'G1 X20 S500', 'M5', 'G1 X30', 'G0 X0 Y5', 'G1 X5 S0'], (x, y) => [x, 100 - y]);
+    assert.equal(runs.length, 1);
+    assert.deepEqual(runs[0].segs.map(s => s.s), [0, 500, 0]);
+    assert.equal(runs[0].segs[1].y0, 100);
+});
+
+test('undo restores old values and redo re-applies them', () => {
+    const source = fs.readFileSync(__dirname + '/script.js', 'utf8');
+    const context = { window: { LaserVector: V }, document: { addEventListener() {}, getElementById() { return null; } }, console, localStorage: { getItem() { return null; }, setItem() {} } };
+    vm.createContext(context);
+    vm.runInContext(source.replace('document.addEventListener(\'DOMContentLoaded\', init);', 'window.testing = { CADApp };'), context);
+    const app = Object.create(context.window.testing.CADApp.prototype);
+    const obj = { id: 1, x: 5, y: 5, power: 10, ops: [{ op: 'fill' }] };
+    Object.assign(app, { objects: [obj], selectedId: null, undoStack: [], redoStack: [] });
+    for (const k of ['renderObjects', 'renderSelection', 'renderLayersPanel', 'updatePropertiesPanel', 'markDirty', 'updateUndoRedoButtons', 'renderFileStatus']) app[k] = () => {};
+    obj.x = 50;
+    app.pushUndo({ type: 'move', objId: 1, oldX: 5, oldY: 5, newX: 50, newY: 5 });
+    const newOps = [{ op: 'off' }];
+    app.pushUndo({ type: 'property', objId: 1, prop: 'ops', oldVal: obj.ops, newVal: newOps });
+    obj.ops = newOps;
+    app.undo();
+    assert.equal(obj.ops[0].op, 'fill');
+    app.undo();
+    assert.equal(obj.x, 5);
+    app.redo();
+    assert.equal(obj.x, 50);
+    app.redo();
+    assert.equal(obj.ops[0].op, 'off');
+});
