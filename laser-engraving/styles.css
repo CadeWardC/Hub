@@ -362,6 +362,28 @@ body {
     cursor: text;
 }
 
+.remove-board-btn {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    padding: 0.5rem 0.8rem;
+    font-size: 0.8rem;
+    font-family: inherit;
+    color: #e4e4e7;
+    background: #18181f;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.remove-board-btn:hover {
+    background: #26262f;
+}
+
+.remove-board-btn.hidden {
+    display: none;
+}
+
 #cad-svg {
     display: block;
     width: 100%;

@@ -532,6 +532,10 @@
 
             // Large board / positions dialog
             this.on(document.getElementById('tool-board'), 'click', () => this.openBoardDialog());
+            // Sits over the canvas: keep its presses from drawing or panning.
+            const removeBoard = document.getElementById('remove-board');
+            for (const type of ['mousedown', 'pointerdown', 'touchstart', 'dblclick']) this.on(removeBoard, type, e => e.stopPropagation());
+            this.on(removeBoard, 'click', () => this.removeBoard());
             this.on(document.getElementById('board-modal-close'), 'click', () => this.closeBoardDialog());
             this.on(this.dom.boardModal, 'mousedown', (e) => {
                 if (e.target === this.dom.boardModal) this.closeBoardDialog();
@@ -3329,6 +3333,7 @@
         }
 
         updateStatus() {
+            document.getElementById('remove-board').classList.toggle('hidden', !this.board);
             this.dom.statusBed.textContent = this.board
                 ? `Board ${fmt(this.board.x)} × ${fmt(this.board.y)} mm · laser ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm`
                 : `${fmt(this.bed.x)} × ${fmt(this.bed.y)} mm`;
@@ -4056,6 +4061,15 @@
             this.markDirty();
         }
 
+        // Back to the plain build plate. The board's size and settings are kept
+        // for next time; only typed-in hole measurements are lost, so ask first.
+        removeBoard() {
+            const measured = Object.values(this.boardMeasured).some(m => Object.values(m).some(v => v != null));
+            if (measured && !confirm('Remove the board? The hole positions you measured will be cleared.')) return;
+            this.setBoardMode(false);
+            this.renderBoardLayer();
+        }
+
         // Footprints of everything on the board, in board coordinates. Imported SVGs
         // use their drawn shapes, not the file's page, so margins don't block holes.
         boardItems() {
@@ -4166,7 +4180,7 @@
                         ${num('h', 'Board length (mm)', 'min="1" step="0.1"')}
                     </div>
                     <p class="panel-hint">Laser work area: ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm. 4 ft × 2 ft is 1219.2 × 609.6 mm.</p>
-                    <button class="prop-mode-btn${this.board ? '' : ' active'}" data-board-act="toggle">${this.board ? 'Back to the laser work area only' : 'Use this board'}</button>
+                    <button class="prop-mode-btn${this.board ? '' : ' active'}" data-board-act="toggle">${this.board ? 'Remove board (back to build plate)' : 'Use this board'}</button>
                 </section>`;
             if (this.board) {
                 const p = this.boardPlan || this.computeBoardPlan();
@@ -4272,7 +4286,8 @@
             if (!btn) return;
             const act = btn.dataset.boardAct, n = Number(btn.dataset.n);
             if (act === 'toggle') {
-                this.setBoardMode(!this.board);
+                if (this.board) this.removeBoard();
+                else this.setBoardMode(true);
                 this.boardPlan = this.computeBoardPlan();
                 this.renderBoardLayer();
                 this.renderBoardDialog();
