@@ -83,6 +83,80 @@ test('runs split between positions keep every millimetre exactly once', () => {
     });
 });
 
+test('an outline on the edge of the design survives G-code rounding', () => {
+    // The backing's outline is a rectangle lying exactly on the design box.
+    // Read back from G-code (rounded to 0.001 mm) its edges can sit a hair
+    // outside the box; they must still be cut, once.
+    for (const laser of [{ w: 400, h: 400 }, { w: 400, h: 415 }]) {
+        const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser, items: [{ x: 292.2, y: 101.6, w: 635, h: 406.4 }] });
+        const e = 0.0004, x0 = 292.2 - e, y0 = 101.6 - e, x1 = 927.2 + e, y1 = 508 + e;
+        const outline = { segs: [[x0, y1, x1, y1], [x1, y1, x1, y0], [x1, y0, x0, y0], [x0, y0, x0, y1]]
+            .map(([a, b, c, d]) => ({ x0: a, y0: b, x1: c, y1: d, s: 1000, f: 100 })) };
+        const len = rs => rs.reduce((s, r) => s + r.segs.reduce((t, g) => t + (g.s > 0 ? Math.hypot(g.x1 - g.x0, g.y1 - g.y0) : 0), 0), 0);
+        const split = V.splitRuns([outline], plan, { marginX: 5, marginY: 1.5 });
+        close(split.reduce((s, rs) => s + len(rs), 0), len([outline]), 1e-3);
+        // The top edge in particular is burned.
+        const top = split.flat().flatMap(r => r.segs).filter(g => g.s > 0 && Math.abs(g.y0 - y0) < 0.01 && Math.abs(g.y1 - y0) < 0.01);
+        close(top.reduce((s, g) => s + Math.abs(g.x1 - g.x0), 0), x1 - x0, 1e-3);
+    }
+});
+
+test('alignment points sit where the last cuts ended, plus holes or points back along them', () => {
+    const rect = (x0, y0, x1, y1, s, f) => ({ segs: [[x0, y1, x1, y1], [x1, y1, x1, y0], [x1, y0, x0, y0], [x0, y0, x0, y1]]
+        .map(([a, b, c, d]) => ({ x0: a, y0: b, x1: c, y1: d, s, f })) });
+    // Backing case: 400 x 415 laser, two positions, no room for holes.
+    {
+        const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser: { w: 400, h: 415 }, items: [{ x: 14.26, y: 18.13, w: 635, h: 406.4 }] });
+        assert.equal(plan.tiles.length, 2);
+        assert.equal(plan.holes.length, 0);
+        const fill = { segs: [{ x0: 14.26, y0: 100, x1: 649.26, y1: 100, s: 500, f: 4000 }] };
+        const score = { segs: [{ x0: 200, y0: 150, x1: 500, y1: 160, s: 300, f: 2000 }] };
+        const outline = rect(14.26, 18.13, 649.26, 424.53, 1000, 100);
+        const split = V.splitRuns([fill, score, outline], plan, { marginX: 5, marginY: 1.5 });
+        assert.deepEqual(V.alignPoints(split, plan, 0), []);
+        const pts = V.alignPoints(split, plan, 1, { marginX: 5 });
+        assert.equal(pts.length, 4);
+        const seamX = plan.tiles[0].rect.x + plan.tiles[0].rect.w;
+        // The two ends are where the outline crosses the seam: top and bottom edge.
+        const ends = pts.filter(p => p.kind === 'end').sort((a, b) => a.y - b.y);
+        assert.equal(ends.length, 2);
+        close(ends[0].x, seamX, 1e-6); close(ends[0].y, 18.13, 1e-6);
+        close(ends[1].x, seamX, 1e-6); close(ends[1].y, 424.53, 1e-6);
+        assert.ok(ends.every(p => /cut from position 1/.test(p.label)));
+        // The other two lie 20 mm back along those edges, inside position 1's part.
+        const backs = pts.filter(p => p.kind === 'back').sort((a, b) => a.y - b.y);
+        assert.equal(backs.length, 2);
+        close(backs[0].x, seamX - 20, 1e-6); close(backs[0].y, 18.13, 1e-6);
+        close(backs[1].x, seamX - 20, 1e-6); close(backs[1].y, 424.53, 1e-6);
+        // Every point is inside position 2's work area.
+        for (const p of pts) {
+            const [mx, my] = V.toMachine(plan.tiles[1], plan.laser, p.x, p.y);
+            assert.ok(mx > 0 && mx < 400 && my > 0 && my < 415, `point ${p.label} is outside the work area`);
+        }
+        // Only the cut counts as a cut; the fill row and the score are not.
+        const isCut = V.cutRunTest(split.flat());
+        assert.equal(isCut(fill), false);
+        assert.equal(isCut(score), false);
+        assert.equal(isCut(outline), true);
+    }
+    // With holes: the last two points are the holes.
+    {
+        const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser: { w: 400, h: 400 }, items: [{ x: 40, y: 100, w: 635, h: 406.4 }] });
+        const split = V.splitRuns([rect(40, 100, 675, 506.4, 1000, 300)], plan, { marginX: 5, marginY: 1.5 });
+        for (let i = 1; i < plan.tiles.length; i++) {
+            const pts = V.alignPoints(split, plan, i, { marginX: 5 });
+            assert.equal(pts.length, 4, `position ${i + 1}`);
+            // The first two are on the cut (its end, then another end or a point
+            // back along it); the last two are the holes.
+            assert.equal(pts[0].kind, 'end');
+            assert.ok(['end', 'back'].includes(pts[1].kind));
+            assert.deepEqual(pts.slice(2).map(p => p.kind), ['hole', 'hole']);
+            const holes = plan.tiles[i].alignHoles;
+            close(pts[2].x, holes[0].x); close(pts[3].y, holes[1].y);
+        }
+    }
+});
+
 test('a design that fits the laser needs one position and no holes', () => {
     const plan = V.planBoard({ board: { w: 1219.2, h: 609.6 }, laser: { w: 400, h: 400 }, items: [{ x: 10, y: 10, w: 300, h: 200 }] });
     assert.equal(plan.tiles.length, 1);
@@ -130,4 +204,17 @@ test('undo restores old values and redo re-applies them', () => {
     assert.equal(obj.x, 50);
     app.redo();
     assert.equal(obj.ops[0].op, 'off');
+});
+
+test('burn bounds cover powered moves and arcs, not travel', () => {
+    assert.deepEqual(V.burnBounds('G0 X0 Y0\nM3 S0\nG1 X5 Y5 S0 F100\nG1 X20 Y10 S500\nG1 X90 S0\nM5\nG0 X0 Y0'), { x1: 5, y1: 5, x2: 20, y2: 10 });
+    assert.deepEqual(V.burnBounds('M3\nG0 X30 Y20\nG2 X30 Y20 I-10 J0 S500 F100'), { x1: 10, y1: 10, x2: 30, y2: 30 });
+    assert.equal(V.burnBounds('M3 S0\nG1 X5 Y5'), null);
+});
+
+test('an attribute written twice on one element is kept once', () => {
+    const f = V.dropRepeatedAttributes;
+    assert.equal(f('<svg><path d="M 0 0" data-note="a > b" data-note="c" /></svg>'), '<svg><path d="M 0 0" data-note="a > b" /></svg>');
+    const fine = `<?xml version='1.0'?><!-- <p a="1" a="2"> --><svg a="1"><g a="1" data-a='a="1" a="2"'/><text>x a="1" a="2"</text></svg>`;
+    assert.equal(f(fine), fine);
 });

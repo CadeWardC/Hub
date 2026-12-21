@@ -389,12 +389,30 @@
     }
 
     function parseSvgText(text, opts) {
-        const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
-        const svg = doc.documentElement;
-        if (!svg || (svg.localName || '').toLowerCase() !== 'svg' || doc.getElementsByTagName('parsererror').length) {
-            throw new Error('This file is not a readable SVG.');
-        }
+        const read = src => {
+            const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
+            const svg = doc.documentElement;
+            const ok = svg && (svg.localName || '').toLowerCase() === 'svg' && !doc.getElementsByTagName('parsererror').length;
+            return ok ? svg : null;
+        };
+        const svg = read(text) || read(dropRepeatedAttributes(text));
+        if (!svg) throw new Error('This file is not a readable SVG.');
         return parseSvgElement(svg, opts);
+    }
+
+    // One attribute written twice on an element makes a browser reject the
+    // whole file. Keep the first of each, as HTML does. Comments, CDATA and
+    // the text between tags are left alone.
+    function dropRepeatedAttributes(text) {
+        return text.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<[A-Za-z_](?:[^<>"']|"[^"]*"|'[^']*')*>/g, tag => {
+            if (tag[1] === '!') return tag;
+            const seen = new Set();
+            return tag.replace(/\s+([^\s=<>"'\/]+)\s*=\s*(?:"[^"]*"|'[^']*')/g, (attr, name) => {
+                if (seen.has(name)) return '';
+                seen.add(name);
+                return attr;
+            });
+        });
     }
 
     function layersBBox(layers) {
@@ -537,6 +555,37 @@
             x = tx; y = ty;
         }
         return runs.filter(r => r.segs.some(sg => sg.s > 0));
+    }
+
+    // Machine-space box around everything a G-code text burns (moves with the
+    // laser on and S above 0), or null. Arcs count as their whole circle.
+    function burnBounds(text) {
+        let x = 0, y = 0, s = 0, on = false, any = false;
+        const b = { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
+        const add = (px, py) => {
+            any = true;
+            b.x1 = Math.min(b.x1, px); b.x2 = Math.max(b.x2, px);
+            b.y1 = Math.min(b.y1, py); b.y2 = Math.max(b.y2, py);
+        };
+        for (const raw of text.split('\n')) {
+            const line = raw.replace(/;.*$/, '');
+            const w = {};
+            for (const m of line.matchAll(/([GMXYIJS])\s*([-+]?(?:\d+\.?\d*|\.\d+))/g)) if (!(m[1] in w)) w[m[1]] = parseFloat(m[2]);
+            if (w.M === 5) on = false;
+            else if (w.M === 3 || w.M === 4) on = true;
+            if (w.S !== undefined) s = w.S;
+            if (!(w.G >= 0 && w.G <= 3) || (w.X === undefined && w.Y === undefined)) continue;
+            const nx = w.X === undefined ? x : w.X, ny = w.Y === undefined ? y : w.Y;
+            if (w.G > 0 && on && s > 0) {
+                add(x, y); add(nx, ny);
+                if (w.G > 1) {
+                    const i = w.I || 0, j = w.J || 0, r = Math.hypot(i, j);
+                    add(x + i - r, y + j - r); add(x + i + r, y + j + r);
+                }
+            }
+            x = nx; y = ny;
+        }
+        return any ? b : null;
     }
 
     // Liang-Barsky clip of a segment to a rectangle. Returns [t0, t1] or null.
@@ -744,8 +793,19 @@
             });
             return best;
         };
-        const halfOpen = (t, x, y) => {
+        // Clip areas: each position's rectangle, grown by 0.5 mm on the sides
+        // that are the design's outer edge (seams between positions stay
+        // exact). Moves read back from rounded G-code can sit a hair outside
+        // the design box; without this an outline lying on the box is lost.
+        const EDGE = 0.5;
+        const clipRects = tiles.map(t => {
             const r = t.rect;
+            const l = t.col === 0 ? EDGE : 0, rt = t.col === plan.cols - 1 ? EDGE : 0;
+            const tp = t.row === 0 ? EDGE : 0, b = t.row === plan.rows - 1 ? EDGE : 0;
+            return { x: r.x - l, y: r.y - tp, w: r.w + l + rt, h: r.h + tp + b };
+        });
+        const halfOpen = (t, x, y) => {
+            const r = clipRects[t.n - 1];
             const lastCol = t.col === plan.cols - 1, lastRow = t.row === plan.rows - 1;
             return x >= r.x - 1e-9 && (lastCol ? x <= r.x + r.w + 1e-9 : x < r.x + r.w - 1e-9) &&
                 y >= r.y - 1e-9 && (lastRow ? y <= r.y + r.h + 1e-9 : y < r.y + r.h - 1e-9);
@@ -788,7 +848,7 @@
                 };
                 for (const s of run.segs) {
                     if (!(s.s > 0)) continue;
-                    const c = clipTo(s, t.rect);
+                    const c = clipTo(s, clipRects[ti]);
                     if (!c || !halfOpen(t, (c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)) { finish(); continue; }
                     const last = cur && cur.segs[cur.segs.length - 1];
                     if (last && Math.abs(last.x1 - c.x0) < 1e-6 && Math.abs(last.y1 - c.y0) < 1e-6) cur.segs.push(c);
@@ -799,6 +859,112 @@
         }
         return out;
     }
+
+    // ---------- Alignment points and cut outlines ----------
+
+    // A traced line (cut or score) has a burning move that is not a horizontal
+    // scan row. Fills and pictures burn horizontal rows only.
+    function isLineRun(run) {
+        return run.segs.some(s => s.s > 0 && Math.abs(s.y1 - s.y0) > 1e-9);
+    }
+
+    // The cuts of a job: moves burned at the highest power any traced line
+    // uses, at a speed such a line uses (red cuts outrank blue scores). Judged
+    // by power and speed so a straight piece of a cut, split off at a seam,
+    // still counts. Returns a predicate for runs.
+    function cutRunTest(allRuns) {
+        let top = 0;
+        for (const r of allRuns) if (isLineRun(r)) for (const s of r.segs) if (s.s > top) top = s.s;
+        const feeds = new Set();
+        for (const r of allRuns) if (isLineRun(r)) for (const s of r.segs) if (top > 0 && Math.abs(s.s - top) < 1e-9) feeds.add(s.f);
+        return run => top > 0 && run.segs.some(s => Math.abs(s.s - top) < 1e-9 && feeds.has(s.f));
+    }
+
+    const powered = run => run.segs.filter(s => s.s > 0);
+
+    // Up to four points to line up position index i (0-based) before it runs:
+    // the two places, farthest apart, where an earlier position's cut stopped at
+    // this position's seam ("ends"), plus the alignment holes when the plan has
+    // them, otherwise one point `back` mm back along each of those cuts (so a
+    // twist shows too). `split` is splitRuns' output. Points stay inside the
+    // position's work area less the margins.
+    function alignPoints(split, plan, i, opts) {
+        const tile = plan.tiles[i];
+        if (!tile || i === 0) return [];
+        const back = opts && opts.back != null ? opts.back : 20;
+        // A point needs room for its 1.5 mm cross inside the work area.
+        const u = inset(tile.win, 1.5);
+        const inside = (x, y) => x >= u.x - 1e-6 && x <= u.x + u.w + 1e-6 && y >= u.y - 1e-6 && y <= u.y + u.h + 1e-6;
+        const all = split.flat();
+        const isCut = cutRunTest(all);
+        const near = (a, b) => Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3;
+        const here = [];
+        for (const r of split[i]) {
+            const p = powered(r);
+            if (p.length) here.push([p[0].x0, p[0].y0], [p[p.length - 1].x1, p[p.length - 1].y1]);
+        }
+        // Earlier pieces ending where a piece of this position starts or ends.
+        const found = [];
+        for (let k = 0; k < i; k++) {
+            for (const r of split[k]) {
+                const p = powered(r);
+                if (!p.length) continue;
+                const cut = isCut(r);
+                for (const atEnd of [true, false]) {
+                    const pt = atEnd ? [p[p.length - 1].x1, p[p.length - 1].y1] : [p[0].x0, p[0].y0];
+                    if (!inside(pt[0], pt[1]) || !here.some(h => near(h, pt))) continue;
+                    // Points back along this earlier piece, away from the seam.
+                    const segs = atEnd ? p.slice().reverse().map(s => ({ x0: s.x1, y0: s.y1, x1: s.x0, y1: s.y0 })) : p;
+                    const walk = dist => {
+                        let left = dist, bx = pt[0], by = pt[1];
+                        for (const s of segs) {
+                            const len = Math.hypot(s.x1 - s.x0, s.y1 - s.y0);
+                            if (len < 1e-9) continue;
+                            const t = Math.min(1, left / len);
+                            const nx = s.x0 + (s.x1 - s.x0) * t, ny = s.y0 + (s.y1 - s.y0) * t;
+                            if (!inside(nx, ny)) break;
+                            bx = nx; by = ny; left -= len * t;
+                            if (left <= 1e-9) break;
+                        }
+                        return { x: bx, y: by, d: Math.hypot(bx - pt[0], by - pt[1]) };
+                    };
+                    const b1 = walk(back), b2 = walk(2 * back);
+                    const backs = [];
+                    if (b1.d >= 3) backs.push(b1);
+                    if (b2.d >= b1.d + 3) backs.push(b2);
+                    found.push({ x: pt[0], y: pt[1], cut, from: k + 1, backs });
+                }
+            }
+        }
+        const pool = found.some(f => f.cut) ? found.filter(f => f.cut) : found;
+        let pair = pool.slice(0, 1);
+        let best = -1;
+        for (let a = 0; a < pool.length; a++) {
+            for (let b = a + 1; b < pool.length; b++) {
+                const d = Math.hypot(pool[a].x - pool[b].x, pool[a].y - pool[b].y);
+                if (d > best) { best = d; pair = [pool[a], pool[b]]; }
+            }
+        }
+        // Four points: the ends, then the holes, then points back along the
+        // cuts (nearest first) to make up the number.
+        // With only one cut end, the point back along it comes next so the
+        // first two points are always on the cut.
+        const want = 4;
+        const pts = pair.map(f => ({ x: f.x, y: f.y, what: `end of the ${f.cut ? 'cut' : 'line'} from position ${f.from}`, kind: 'end' }));
+        const backs = [];
+        for (let level = 0; level < 2; level++) {
+            for (const f of pair) {
+                const b = f.backs[level];
+                if (b) backs.push({ x: b.x, y: b.y, what: `${fmtNum(b.d)} mm back along the ${f.cut ? 'cut' : 'line'} that ends at the seam`, kind: 'back' });
+            }
+        }
+        while (pts.length < 2 && backs.length) pts.push(backs.shift());
+        for (const h of tile.alignHoles) if (pts.length < want) pts.push({ x: h.x, y: h.y, what: `centre of hole ${h.label}`, kind: 'hole' });
+        while (pts.length < want && backs.length) pts.push(backs.shift());
+        return pts.map((p, k) => ({ x: p.x, y: p.y, kind: p.kind, label: `${k + 1}: ${p.what}` }));
+    }
+
+    const fmtNum = v => String(Math.round(v * 10) / 10);
 
     // ---------- Position -> machine coordinates ----------
 
@@ -834,9 +1000,9 @@
     }
 
     const api = {
-        parseTransform, pathToSubpaths, parseSvgElement, parseSvgText, normColor, lengthToMM,
+        parseTransform, pathToSubpaths, parseSvgElement, parseSvgText, dropRepeatedAttributes, burnBounds, normColor, lengthToMM,
         scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, splitRuns,
-        toMachine, correction, circlePoints, unionBox
+        toMachine, correction, circlePoints, unionBox, isLineRun, cutRunTest, alignPoints
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     root.LaserVector = api;

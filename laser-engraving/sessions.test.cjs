@@ -6,7 +6,7 @@ const source = fs.readFileSync(__dirname + '/script.js', 'utf8');
 let blankRows = new Set([1]);
 let marginFixture = false;
 const context = {
-    window: {}, console, setTimeout, clearTimeout,
+    window: { LaserVector: require('./vector.js') }, console, setTimeout, clearTimeout,
     Image: class { set src(value) { queueMicrotask(() => this.onload()); } },
     document: {
         addEventListener() {}, getElementById() { return null; },
@@ -213,6 +213,8 @@ test('session download is a standalone file for the selected image with power cl
     assert.equal(saved.name, 'Tiger-session-2.gc');
     assert.match(saved.content, /Scan rows 4-7 of 7/);
     assert.ok(saved.content.indexOf('S0') < saved.content.indexOf('M3'));
+    // The 2% bounding box comes first and waits for the button.
+    assert.match(saved.content, /Bounding box preview at 2%[\s\S]*?S20 F1500[\s\S]*?M5\nS0\nM0\n[\s\S]*?S\d+ F1500/);
     assert.match(saved.content, /M5\nM9\nG0 X0 Y0$/);
     assert.equal(button.disabled, false);
     assert.match(status.textContent, /downloaded/);
