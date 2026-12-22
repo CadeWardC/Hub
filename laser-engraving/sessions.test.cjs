@@ -79,6 +79,23 @@ test('two sessions preserve original burn segments, scan parity, rotation and pa
     }
 });
 
+test('shade sections burn each grey at its own power and leave 0% sections alone', async () => {
+    const app = Object.create(CADApp.prototype);
+    app.bed = { x: 100, y: 100 };
+    // The fixture's greys are 0, 80 and 160: sections 0, 1 and 2 of 4.
+    const obj = { type: 'image', x: 12, y: 15, width: 0.4, height: 0.7, power: null, speed: 1500,
+        passes: 1, engraveMode: 'sections', shades: [60, 35.5, 10, 0], href: 'fixture' };
+    const powers = async o => [...new Set(burns(await app.generateImageMoves(o), app.mp(o, o.x, o.y)).map(b => JSON.parse(b)[4]))].sort((a, b) => a - b);
+    assert.deepEqual(await powers(obj), [100, 355, 600]);
+    assert.deepEqual(await powers({ ...obj, shades: [60, 0, 10, 0] }), [100, 600]);
+    const first = await app.generateImageMoves(obj, imageSessionRange(obj, 1));
+    const second = await app.generateImageMoves(obj, imageSessionRange(obj, 2));
+    const start = app.mp(obj, obj.x, obj.y);
+    assert.deepEqual([...burns(first, start), ...burns(second, start)].sort(), burns(await app.generateImageMoves(obj), start).sort());
+    const gc = await app.objectToGC({ ...obj, name: 'P' });
+    assert.match(gc, /Shade sections, darkest first: 60%, 35.5%, 10%, 0%/);
+});
+
 test('blank image rows produce no travel and each pass positions at its first active row', async () => {
     const app = Object.create(CADApp.prototype);
     app.bed = { x: 100, y: 100 };

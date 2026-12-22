@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LaserEngraving</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>✦</text></svg>">
-    <link rel="stylesheet" href="styles.css?v=13">
+    <link rel="stylesheet" href="styles.css?v=14">
 </head>
 <body>
     <div id="app">
@@ -66,6 +66,7 @@
                             <button class="add-btn tool-btn" data-tool="text" title="Click where the text goes (T)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg><span>Text</span></button>
                             <button class="add-btn tool-btn" data-tool="polyline" title="Click point by point; click the first point to close it (P)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 21 9 3 15 21 21 9"/></svg><span>Line</span></button>
                             </div>
+                            <button class="btn-quiet" id="add-shade-test" title="Adds a grid of powers and speeds to burn on scrap, already filled in">Shade test</button>
                             <button class="link-btn" id="tool-board">Bigger than your laser? Split it into plates</button>
                         </section>
                         <section class="step hidden" id="step-numbers">
@@ -228,7 +229,7 @@
     </div>
 
     <script src="vector.js?v=7"></script>
-    <script src="settings.js?v=1"></script>
-    <script src="script.js?v=30"></script>
+    <script src="settings.js?v=2"></script>
+    <script src="script.js?v=31"></script>
 </body>
 </html>

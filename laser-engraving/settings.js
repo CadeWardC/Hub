@@ -32,6 +32,73 @@
         return out;
     }
 
+    // ---------- Pictures in shade sections ----------
+
+    // The greys are cut into equal sections, darkest first, each with its own
+    // power: null = not set yet, 0 = left unburned.
+    const usesSections = obj => obj.type === 'image' && obj.engraveMode === 'sections' && Array.isArray(obj.shades);
+
+    // The lightest section starts unburned, like a white SVG colour.
+    const blankShades = n => Array.from({ length: n }, (_, i) => i === n - 1 ? 0 : null);
+
+    // Section of one grey value (0 black to 255 white).
+    const shadeIndex = (gray, n) => Math.min(n - 1, Math.max(0, Math.floor(gray / 255 * n)));
+
+    const tenth = v => Math.round(v * 10) / 10;
+
+    // Another number of sections: the two ends keep their power.
+    function resizeShades(shades, n) {
+        const out = Array(n).fill(null);
+        out[0] = shades[0];
+        out[n - 1] = shades[shades.length - 1];
+        return out;
+    }
+
+    // Middle sections spaced evenly between the user's two end powers, or null
+    // while an end is missing.
+    function evenShades(shades) {
+        const a = shades[0], b = shades[shades.length - 1], n = shades.length - 1;
+        if (a === null || b === null) return null;
+        return shades.map((_, i) => tenth(a + (b - a) * i / n));
+    }
+
+    // ---------- Shade test ----------
+
+    // Every power and speed of a test grid, or null while a number is missing.
+    function testGrid(t) {
+        if (!t || ![t.from, t.to].every(p => positive(p) && p <= 100) || ![t.slow, t.fast].every(positive)) return null;
+        const spread = (a, b, n) => Array.from({ length: n }, (_, i) => n === 1 ? b : a + (b - a) * i / (n - 1));
+        return {
+            powers: spread(t.from, t.to, t.steps).map(tenth),
+            speeds: spread(t.slow, t.fast, t.rows).map(Math.round)
+        };
+    }
+
+    // Numbers an item fills areas with: only those say anything about shades.
+    // Outlines are cut far slower and would scorch a filled patch.
+    function fillNumbers(obj) {
+        if (usesSections(obj)) return { power: Math.max(...obj.shades.map(p => p || 0)), speed: obj.speed, passes: obj.passes };
+        if (obj.type === 'vector') return (obj.ops || []).find(op => op.op === 'fill' && isSet(op)) || null;
+        return obj.type === 'image' || obj.type === 'text' || ((obj.type === 'rect' || obj.type === 'ellipse') && obj.mode === 'engrave') ? obj : null;
+    }
+
+    // A ready-made test. With numbers: shades up to that power, at that speed.
+    // Without: a wide sweep to find some. Shown on the card, editable.
+    function testDefaults(from) {
+        if (isSet(from)) {
+            const s = from.speed;
+            return { from: Math.max(0.1, tenth(from.power / 10)), to: from.power, steps: 10, slow: s, fast: s, rows: 1, passes: from.passes || 1, patch: 8 };
+        }
+        return { from: 10, to: 100, steps: 10, slow: 2000, fast: 6000, rows: 3, passes: 1, patch: 8 };
+    }
+
+    // Highest power and speed an item uses, for labels and G-code comments.
+    function peak(obj) {
+        if (usesSections(obj)) return { power: Math.max(...obj.shades.map(p => p || 0)), speed: obj.speed };
+        if (obj.type === 'shadetest') return { power: Math.max(obj.test.from, obj.test.to), speed: Math.max(obj.test.slow, obj.test.fast) };
+        return { power: obj.power, speed: obj.speed };
+    }
+
     // What still needs numbers: SVG colour indexes, or [0] for any other item.
     function needs(obj) {
         if (obj.type === 'vector') {
@@ -40,6 +107,8 @@
                 return !op || (op.op !== 'off' && !isSet(op));
             });
         }
+        if (obj.type === 'shadetest') return testGrid(obj.test) ? [] : [0];
+        if (usesSections(obj)) return positive(obj.speed) && obj.shades.every(p => p >= 0 && p <= 100 && p !== null) ? [] : [0];
         return isSet(obj) ? [] : [0];
     }
 
@@ -48,6 +117,7 @@
         if (obj.visible === false) return 'hidden';
         if (needs(obj).length) return 'needs';
         if (obj.type === 'vector' && obj.ops.every(op => op.op === 'off')) return 'off';
+        if (usesSections(obj) && !obj.shades.some(positive)) return 'off';
         return 'ready';
     }
 
@@ -75,7 +145,10 @@
         return cleared;
     }
 
-    const api = { isSet, blankOp, switchOp, needs, state, clearOldGuesses };
+    const api = {
+        isSet, blankOp, switchOp, needs, state, clearOldGuesses,
+        usesSections, blankShades, shadeIndex, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, peak
+    };
     if (typeof window !== 'undefined') window.LaserSettings = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

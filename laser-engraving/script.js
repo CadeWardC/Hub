@@ -79,7 +79,7 @@
 
     const PROJECT_FORMAT = 'laserengraving-project';
     const PROJECT_VERSION = 1;
-    const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline', 'vector'];
+    const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline', 'vector', 'shadetest'];
     const BOARD_KEY = 'laserEngraving_board';
     const V = window.LaserVector;
     const S = window.LaserSettings;
@@ -532,6 +532,8 @@
             this.on(window, 'keydown', (e) => {
                 if (e.key === 'Escape' && !this.dom.boardModal.classList.contains('hidden')) this.closeBoardDialog();
             });
+
+            this.on(document.getElementById('add-shade-test'), 'click', () => this.addShadeTest());
 
             // Upload image
             this.on(document.getElementById('tool-upload'), 'click', () => {
@@ -1197,7 +1199,7 @@
                 if (o.visible === false) continue;
                 // Test in the object's local frame so rotated shapes hit accurately.
                 const p = this.toLocal(o, wx, wy);
-                if (o.type === 'rect' || o.type === 'image' || o.type === 'text' || o.type === 'vector') {
+                if (o.type === 'rect' || o.type === 'image' || o.type === 'text' || o.type === 'vector' || o.type === 'shadetest') {
                     if (p.x >= o.x && p.x <= o.x + o.width && p.y >= o.y && p.y <= o.y + o.height) {
                         return o;
                     }
@@ -1277,7 +1279,8 @@
             }
             const cx = bx + bw / 2;
             const cy = by + bh / 2;
-            const handles = [
+            // A test's size follows from its patches: it only turns.
+            const handles = obj.type === 'shadetest' ? [] : [
                 { name: 'tl', x: bx, y: by },
                 { name: 'tm', x: cx, y: by },
                 { name: 'tr', x: bx + bw, y: by },
@@ -1424,7 +1427,7 @@
         // ---------- OBJECT MANAGEMENT ----------
 
         addObject(props, skipUndo) {
-            const typeLabel = { rect: 'Box', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG' };
+            const typeLabel = { rect: 'Box', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG', shadetest: 'Shade test' };
             const base = typeLabel[props.type] || 'Object';
             let count = 1;
             while (this.objects.some(o => o.name === base + ' ' + count)) count++;
@@ -1434,6 +1437,7 @@
             if (props.type === 'text') {
                 this.measureTextObject(obj);
             }
+            if (props.type === 'shadetest') this.sizeShadeTest(obj);
             this.objects.push(obj);
             this.selectObject(obj.id);
             this.renderObjects();
@@ -1541,7 +1545,7 @@
         // ---------- OBJECT INFO MODAL ----------
 
         objTypeLabel(obj) {
-            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Box', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing' };
+            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Box', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing', shadetest: 'Shade test' };
             return typeLabels[obj.type] || 'Object';
         }
 
@@ -1574,17 +1578,23 @@
         // What the export would do now: needs = visible items still missing a
         // number (they block it), ready = items that will burn.
         readiness() {
-            const needs = [], ready = [];
+            const needs = [], ready = [], tests = [];
             for (const o of this.objects) {
                 const st = S.state(o);
+                if (o.type === 'shadetest') {
+                    if (st !== 'hidden') tests.push(o);
+                    continue;
+                }
                 if (st === 'needs') needs.push(o);
                 else if (st === 'ready') ready.push(o);
             }
-            const over = this.board ? [] : ready.concat(needs).filter(o => {
+            const over = this.board ? [] : ready.concat(needs, tests).filter(o => {
                 const b = this.footprint(o);
                 return b.x < -0.01 || b.y < -0.01 || b.x + b.w > this.bed.x + 0.01 || b.y + b.h > this.bed.y + 0.01;
             });
-            return { needs, ready, over };
+            // With nothing else on the plate, the export button is for the test.
+            const test = !needs.length && !ready.length ? tests.find(o => o.id === this.selectedId) || tests[0] : null;
+            return { needs, ready, over, tests, test };
         }
 
         needsText(needs) {
@@ -1596,7 +1606,7 @@
         // a number box never loses focus.
         updateReadiness() {
             if (!this.dom.exportBtn) return;
-            const { needs, ready, over } = this.readiness();
+            const { needs, ready, over, tests, test } = this.readiness();
             for (const el of this.dom.layersList.querySelectorAll('.layer-item')) {
                 const o = this.objects.find(x => x.id === Number(el.dataset.id));
                 const label = el.querySelector('.item-state');
@@ -1608,16 +1618,19 @@
                     : st === 'off' ? 'Nothing to burn'
                     : st === 'needs' ? (on.length > 1 ? `${left} of ${on.length} colours need numbers` : 'Needs numbers')
                     : on.length > 1 ? `${on.length} colours set`
+                    : o.type === 'shadetest' ? 'Test, exported on its own'
+                    : S.usesSections(o) ? `${o.shades.filter(p => p > 0).length} shades, up to ${fmt(S.peak(o).power)}% at ${fmt(o.speed)} mm/min`
                     : `${fmt(on[0].power)}% at ${fmt(on[0].speed)} mm/min${(on[0].passes || 1) > 1 ? ` × ${on[0].passes}` : ''}`;
             }
-            this.dom.panelBody.querySelectorAll('[data-required]').forEach(el => el.classList.toggle('needs', !(parseFloat(el.value) > 0)));
+            this.dom.panelBody.querySelectorAll('[data-required]').forEach(el => el.classList.toggle('needs', this.isEmptyNumber(el)));
             this.dom.exportBtn.classList.toggle('blocked', needs.length > 0);
-            this.dom.exportBtn.disabled = !needs.length && !ready.length;
-            this.dom.exportBtn.textContent = needs.length ? 'Set the missing numbers'
+            this.dom.exportBtn.disabled = !needs.length && !ready.length && !test;
+            this.dom.exportBtn.textContent = test ? 'Export shade test' : needs.length ? 'Set the missing numbers'
                 : this.board ? 'Choose a position to export' : 'Export G-code';
             this.dom.exportStatus.textContent = needs.length ? this.needsText(needs)
+                : test ? (S.needs(test).length ? 'The shade test has an empty number.' : 'Shade test ready. Check its numbers first.')
                 : !ready.length ? 'Add something to burn first.'
-                : `${ready.length} item${ready.length === 1 ? '' : 's'} ready with your numbers.`;
+                : `${ready.length} item${ready.length === 1 ? '' : 's'} ready with your numbers.${tests.length ? ' The shade test is left out.' : ''}`;
             this.dom.exportStatus.className = `export-status ${needs.length ? 'needs' : ready.length ? 'ready' : ''}`;
             const warn = document.getElementById('export-warning');
             warn.textContent = over.length ? `${over.length === 1 ? `“${over[0].name}” goes` : `${over.length} items go`} past the edge of the build plate.` : '';
@@ -1629,10 +1642,16 @@
         focusNumbers(obj) {
             if (!obj) return;
             if (this.selectedId !== obj.id) this.selectObject(obj.id);
-            const el = Array.from(this.dom.panelBody.querySelectorAll('[data-required]')).find(x => !(parseFloat(x.value) > 0));
+            const el = Array.from(this.dom.panelBody.querySelectorAll('[data-required]')).find(x => this.isEmptyNumber(x));
             if (!el) return;
             el.scrollIntoView({ block: 'center' });
             el.focus();
+        }
+
+        // A section may be 0 (left unburned); every other number must be above 0.
+        isEmptyNumber(el) {
+            const v = parseFloat(el.value);
+            return el.dataset.shade != null ? !(v >= 0) : !(v > 0);
         }
 
         // Typed text -> stored value: null when a power or speed box is empty or
@@ -1647,9 +1666,11 @@
 
         showStoredNumber(el) {
             const obj = this.objects.find(o => o.id === this.selectedId);
-            if (!obj || !el.dataset || !el.dataset.num) return;
-            const from = obj.type === 'vector' ? obj.ops[Number(el.dataset.vl)] : obj;
-            const v = from && from[el.dataset.num];
+            if (!obj || !el.dataset) return;
+            const { num, shade, test } = el.dataset;
+            if (!num && shade == null && !test) return;
+            const from = shade != null ? obj.shades : test ? obj.test : obj.type === 'vector' ? obj.ops[Number(el.dataset.vl)] : obj;
+            const v = from && from[shade != null ? shade : test || num];
             el.value = v == null ? '' : fmt(v);
         }
 
@@ -1665,13 +1686,13 @@
         // ---------- ITEM CARD ----------
 
         // Number boxes for one item, or for one colour (i) of an SVG.
-        numbersHTML(n, i) {
+        numbersHTML(n, i, noPower) {
             const box = (key, label, attrs, required) => `
                 <label class="num-field"><span>${label}</span>
                     <input type="number" inputmode="decimal" ${attrs} data-num="${key}"${required ? ' data-required placeholder="Set this"' : ''}
                         ${i == null ? `id="prop-${key}"` : `data-vl="${i}" data-vk="${key}"`} value="${n[key] == null ? '' : fmt(n[key])}"></label>`;
             return `<div class="num-grid">
-                ${box('power', 'Power (%)', 'min="0" max="100" step="any"', true)}
+                ${noPower ? '' : box('power', 'Power (%)', 'min="0" max="100" step="any"', true)}
                 ${box('speed', 'Speed (mm/min)', 'min="0" step="any"', true)}
                 ${box('passes', 'Passes', 'min="1" step="1"')}
                 ${i != null && n.op === 'fill' ? box('interval', 'Line gap (mm)', 'min="0.02" max="2" step="0.01"') : ''}
@@ -1710,6 +1731,170 @@
             }).join('');
         }
 
+        pictureStyleHTML(obj) {
+            if (!S.usesSections(obj)) {
+                return `<p class="panel-hint">${obj.engraveMode === 'grayscale'
+                    ? 'Power follows the picture: black burns at your full power, lighter greys at less, white not at all.'
+                    : 'One power. Closer or wider dots make the greys.'}</p>`;
+            }
+            const n = obj.shades.length;
+            return `
+                <p class="panel-hint">The greys are split into sections, each with its own power. 0 leaves a section unburned.</p>
+                <label class="num-field shade-count"><span>Sections</span>
+                    <select class="preset-pick" data-shade-count>${[2, 3, 4, 5, 6, 7, 8].map(k => `<option${k === n ? ' selected' : ''}>${k}</option>`).join('')}</select></label>
+                <div class="shade-list">${obj.shades.map((p, i) => `
+                    <label class="shade-row">
+                        <span class="shade-swatch" style="background:rgb(${Array(3).fill(Math.round(i / (n - 1) * 255)).join()})"></span>
+                        <span>${i === 0 ? 'Darkest' : i === n - 1 ? 'Lightest' : `Shade ${i + 1}`}</span>
+                        <input type="number" inputmode="decimal" min="0" max="100" step="any" data-required data-shade="${i}" placeholder="Set this" value="${p == null ? '' : fmt(p)}" aria-label="Power for section ${i + 1} (%)">
+                        <span>%</span>
+                    </label>`).join('')}
+                </div>
+                ${n > 2 ? '<button class="btn-quiet" data-card-act="even">Space the middle ones evenly</button>' : ''}`;
+        }
+
+        // ---------- SHADE TEST ----------
+
+        // A labelled grid of filled patches: power goes up from left to right,
+        // one row per speed. Patches use the same line gap as pictures, so a
+        // patch looks the way a picture burned with its numbers will.
+        addShadeTest(from) {
+            const pick = o => { const n = o && o.type !== 'shadetest' ? S.fillNumbers(o) : null; return S.isSet(n) ? n : null; };
+            const source = [from, this.objects.find(o => o.id === this.selectedId), ...this.objects.filter(o => o.type === 'image'), ...this.objects].find(pick);
+            this.addObject({ type: 'shadetest', mode: 'engrave', x: 5, y: 0, test: { ...S.testDefaults(pick(source)), source: source ? source.name : '' } }, true);
+            const obj = this.objects[this.objects.length - 1];
+            // Front left of the plate, where scrap is easy to place.
+            // The next one goes above the tests already there, while there is room.
+            const floor = Math.min(this.bed.y, ...this.objects.filter(o => o !== obj && o.type === 'shadetest').map(o => this.rotatedBBox(o).y));
+            obj.y = floor - obj.height - 5 >= 5 ? floor - obj.height - 5 : Math.max(5, this.bed.y - obj.height - 5);
+            this.pushUndo({ type: 'add', obj: this.snapshotObject(obj) });
+            this.renderObjects();
+            this.renderSelection();
+            this.updatePropertiesPanel();
+            this.dom.panelBody.scrollIntoView({ block: 'nearest' });
+        }
+
+        sizeShadeTest(obj) {
+            const t = obj.test;
+            obj.width = 11 + t.steps * (t.patch + 1);
+            obj.height = 5 + t.rows * (t.patch + 1);
+        }
+
+        // Patches and labels as plain boxes and texts, not turned yet.
+        shadeTestLayout(obj) {
+            const t = obj.test, grid = S.testGrid(t);
+            if (!grid) return [];
+            const parts = [], pitch = t.patch + 1;
+            // Labels use the middle power and the slowest speed, to stay readable.
+            const ink = { mode: 'engrave', power: grid.powers[Math.floor(grid.powers.length / 2)], speed: Math.min(...grid.speeds), passes: t.passes };
+            const label = (text, x, y) => {
+                const o = { type: 'text', text, fontSize: 2.5, x, y, ...ink };
+                this.measureTextObject(o);
+                parts.push(o);
+            };
+            grid.powers.forEach((p, c) => label(`${fmt(p)}%`, obj.x + 11 + c * pitch, obj.y));
+            grid.speeds.forEach((speed, r) => {
+                const y = obj.y + 5 + r * pitch;
+                label(String(speed), obj.x, y + (t.patch - 3) / 2);
+                grid.powers.forEach((power, c) => parts.push({ type: 'rect', mode: 'engrave', x: obj.x + 11 + c * pitch, y, width: t.patch, height: t.patch, power, speed, passes: t.passes }));
+            });
+            return parts;
+        }
+
+        // The same parts turned with the test: each turns about its own middle.
+        shadeTestParts(obj) {
+            return this.shadeTestLayout(obj).map(p => {
+                const c = this.toWorld(obj, p.x + p.width / 2, p.y + p.height / 2);
+                return { ...p, x: c.x - p.width / 2, y: c.y - p.height / 2, rotation: obj.rotation || 0 };
+            });
+        }
+
+        shadeTestToSVG(o, rt) {
+            const parts = this.shadeTestLayout(o);
+            const dose = p => p.power / p.speed, most = Math.max(...parts.filter(p => p.type === 'rect').map(dose));
+            return `<g class="cad-object"${rt} data-id="${o.id}">
+                <rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="#efe2c8"/>${parts.map(p => p.type === 'rect'
+                    ? `<rect x="${fmt(p.x)}" y="${fmt(p.y)}" width="${fmt(p.width)}" height="${fmt(p.height)}" fill="#2b1a0e" fill-opacity="${fmt(dose(p) / most)}"/>`
+                    : `<text x="${fmt(p.x)}" y="${fmt(p.y + p.fontSize)}" font-family="sans-serif" font-size="${fmt(p.fontSize)}" fill="#2b1a0e">${escapeHtml(p.text)}</text>`).join('')}</g>`;
+        }
+
+        shadeTestHTML(obj) {
+            const t = obj.test;
+            const box = (key, label, attrs, required) => `
+                <label class="num-field"><span>${label}</span>
+                    <input type="number" inputmode="decimal" ${attrs} data-test="${key}"${required ? ' data-required placeholder="Set this"' : ''} value="${t[key] == null ? '' : fmt(t[key])}"></label>`;
+            return `
+                <p class="panel-hint">${t.source ? `Filled in from “${escapeHtml(t.source)}”.` : 'A wide starting range, not tuned to your laser: lower the power if yours is strong.'} Burn it on scrap of the same material and stay with the laser.</p>
+                <div class="num-grid">
+                    ${box('from', 'Lightest power (%)', 'min="0" max="100" step="any"', true)}
+                    ${box('to', 'Darkest power (%)', 'min="0" max="100" step="any"', true)}
+                    ${box('steps', 'Shades', 'min="2" max="20" step="1"')}
+                    ${box('rows', 'Speeds to try', 'min="1" max="8" step="1"')}
+                    ${t.rows > 1 ? box('slow', 'Slowest (mm/min)', 'min="0" step="any"', true) : ''}
+                    ${box('fast', t.rows > 1 ? 'Fastest (mm/min)' : 'Speed (mm/min)', 'min="0" step="any"', true)}
+                    ${box('passes', 'Passes', 'min="1" step="1"')}
+                    ${box('patch', 'Square size (mm)', 'min="8" max="30" step="1"')}
+                </div>
+                <button class="btn-quiet" data-card-act="export-test">Export only this test</button>
+                ${this.board ? '<p class="panel-hint">Tiling is on: the test is exported for the front left of one build plate.</p>' : ''}`;
+        }
+
+        onShadeTestInput(obj, el) {
+            const key = el.dataset.test, v = parseFloat(el.value);
+            const limits = { steps: [2, 20], rows: [1, 8], passes: [1, 100], patch: [8, 30] }[key];
+            let value;
+            if (limits) {
+                if (!Number.isFinite(v)) return;
+                value = Math.max(limits[0], Math.min(limits[1], Math.round(v)));
+            } else value = this.readNumber(key === 'from' || key === 'to' ? 'power' : 'speed', el.value);
+            if (value === obj.test[key]) return;
+            const test = { ...obj.test, [key]: value };
+            // One row has one speed; more rows start at half of it.
+            if (test.rows === 1) test.slow = test.fast;
+            else if (obj.test.rows === 1 && test.fast) test.slow = Math.max(1, Math.round(test.fast / 2));
+            this.pushUndo({ type: 'property', objId: obj.id, prop: 'test', oldVal: obj.test, newVal: test });
+            const rowsShown = (obj.test.rows > 1) !== (test.rows > 1);
+            obj.test = test;
+            this.sizeShadeTest(obj);
+            if (rowsShown) {
+                this.updatePropertiesPanel();
+                const again = this.dom.panelBody.querySelector('[data-test="rows"]');
+                if (again) again.focus();
+            }
+            this.renderObjects();
+            this.renderSelection();
+        }
+
+        async exportShadeTest(obj) {
+            if (S.needs(obj).length) { this.focusNumbers(obj); return; }
+            const app = Object.create(this);
+            let test = obj;
+            if (this.board) {
+                app.bed = { ...this.laser };
+                test = { ...obj, rotation: 0, x: 5, y: Math.max(0, this.laser.y - obj.height - 5) };
+            }
+            const b = app.rotatedBBox(test);
+            if (b.x < -0.01 || b.y < -0.01 || b.x + b.w > app.bed.x + 0.01 || b.y + b.h > app.bed.y + 0.01) {
+                alert('The shade test goes past the edge of the build plate. Move it, or use fewer or smaller squares.');
+                return;
+            }
+            await this.saveGC(await app.jobGcode([test]), 'shade-test.gc');
+        }
+
+        onShadeInput(obj, el) {
+            const v = parseFloat(el.value);
+            const power = Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null;
+            const i = Number(el.dataset.shade);
+            if (obj.shades[i] !== power) this.setShades(obj, obj.shades.map((p, k) => k === i ? power : p));
+        }
+
+        setShades(obj, shades) {
+            this.pushUndo({ type: 'property', objId: obj.id, prop: 'shades', oldVal: obj.shades, newVal: shades });
+            obj.shades = shades;
+            this.renderObjects();
+            this.renderSelection();
+        }
+
         // Settings of the selected item. The element sits inside its card in the
         // list (renderLayersPanel puts it there): numbers first, the rest folded.
         updatePropertiesPanel() {
@@ -1727,7 +1912,10 @@
                 `<button class="prop-mode-btn${current === v ? ' active' : ''}" data-${attr}="${v}">${t}</button>`).join('')}</div>`;
 
             let numbers;
-            if (obj.type === 'vector') {
+            const cut = S.usesSections(obj);
+            if (obj.type === 'shadetest') {
+                numbers = this.shadeTestHTML(obj);
+            } else if (obj.type === 'vector') {
                 numbers = (obj.warnings || []).map(w => `<p class="needs-note">${escapeHtml(w)}</p>`).join('') + this.vectorNumbersHTML(obj);
             } else {
                 const shape = obj.type === 'rect' || obj.type === 'ellipse';
@@ -1736,13 +1924,16 @@
                     <div class="prop-row"><label for="prop-text">Text</label><input type="text" id="prop-text" value="${escapeHtml(obj.text || '')}"></div>
                     ${field('prop-fontsize', 'Letter size (mm)', obj.fontSize || 10)}` : ''}
                     ${shape ? toggle('set-mode', obj.mode, [['cut', 'Outline'], ['engrave', 'Fill in']]) : ''}
-                    ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Shades of grey']]) : ''}
-                    ${this.numbersHTML(obj)}
-                    ${this.presetSelectHTML(obj.type === 'image' ? ['engrave'] : shape ? [obj.mode === 'engrave' ? 'engrave' : 'cut'] : ['cut', 'engrave'], obj.presetName, 'id="prop-preset"')}
-                    <div class="card-links"><button class="link-btn" data-card-act="save-preset">Save as preset</button></div>`;
+                    ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Smooth'], ['sections', 'Sections']]) + this.pictureStyleHTML(obj) : ''}
+                    ${this.numbersHTML(obj, null, cut)}
+                    ${cut ? '' : this.presetSelectHTML(obj.type === 'image' ? ['engrave'] : shape ? [obj.mode === 'engrave' ? 'engrave' : 'cut'] : ['cut', 'engrave'], obj.presetName, 'id="prop-preset"')}
+                    <div class="card-links">
+                        ${cut ? '' : '<button class="link-btn" data-card-act="save-preset">Save as preset</button>'}
+                        ${obj.type === 'image' ? '<button class="link-btn" data-card-act="shade-test">Shade test with these numbers</button>' : ''}
+                    </div>`;
             }
 
-            const locked = obj.type === 'text' ? 'disabled' : '';
+            const locked = obj.type === 'text' || obj.type === 'shadetest' ? 'disabled' : '';
             const scale = obj.type === 'vector' ? obj.width / obj.natW : 1;
             const size = section('size', 'Size and position', `
                 ${obj.type === 'polyline' ? '' : `
@@ -1817,6 +2008,13 @@
             if (!obj) return;
             if (obj.type === 'vector' && e.target.dataset.vk) {
                 this.onVectorLayerInput(obj, e.target);
+                return;
+            }
+            if (e.target.dataset.shade != null) { this.onShadeInput(obj, e.target); return; }
+            if (e.target.dataset.test) { this.onShadeTestInput(obj, e.target); return; }
+            if (e.target.dataset.shadeCount != null) {
+                this.setShades(obj, S.resizeShades(obj.shades, Number(e.target.value)));
+                this.updatePropertiesPanel();
                 return;
             }
             const id = e.target.id;
@@ -1913,6 +2111,19 @@
                 const obj = this.objects.find(o => o.id === this.selectedId), i = Number(e.target.dataset.vl) || 0;
                 if (!obj) return;
                 if (act === 'duplicate') { this.duplicateLayer(obj.id); return; }
+                if (act === 'export-test') { this.exportShadeTest(obj); return; }
+                if (act === 'even') {
+                    const shades = S.evenShades(obj.shades);
+                    if (!shades) { this.focusNumbers(obj); return; }
+                    this.setShades(obj, shades);
+                    this.updatePropertiesPanel();
+                    return;
+                }
+                if (act === 'shade-test') {
+                    if (S.isSet(S.fillNumbers(obj))) this.addShadeTest(obj);
+                    else this.focusNumbers(obj);
+                    return;
+                }
                 const from = obj.type === 'vector' ? obj.ops[i] : obj;
                 if (!S.isSet(from)) { this.focusNumbers(obj); return; }
                 if (act === 'copy') {
@@ -1970,6 +2181,7 @@
                 const newStyle = e.target.dataset.setStyle;
                 if (newStyle && obj.type === 'image') {
                     const oldStyle = obj.engraveMode;
+                    if (newStyle === 'sections' && !obj.shades) obj.shades = S.blankShades(4);
                     obj.engraveMode = newStyle;
                     this.pushUndo({ type: 'property', objId: obj.id, prop: 'engraveMode', oldVal: oldStyle, newVal: newStyle });
                     this.updatePropertiesPanel();
@@ -2526,17 +2738,24 @@
         }
 
         async exportGC() {
-            const { needs, ready } = this.readiness();
+            const { needs, ready, test } = this.readiness();
             if (needs.length) {
                 this.focusNumbers(needs[0]);
+                return;
+            }
+            if (test) {
+                await this.exportShadeTest(test);
                 return;
             }
             if (this.board) {
                 this.openBoardDialog();
                 return;
             }
-            const validObjects = ready;
-            if (validObjects.length === 0) return;
+            if (ready.length) await this.saveGC(await this.jobGcode(ready), 'engrave.gc');
+        }
+
+        // One complete file: header, bounding box preview, then every item.
+        async jobGcode(validObjects) {
             dlog('export', `${validObjects.length} of ${this.objects.length} objects will burn`, validObjects.map(o => ({ name: o.name, power: o.power, speed: o.speed })));
             let gc = [];
             gc.push('; Header');
@@ -2562,12 +2781,15 @@
             gc.push(...framePreview(bodies.join('\n')), ...bodies);
             gc.push('M5');
             gc.push('G0 X0 Y0');
-            const gcContent = gc.join('\n');
-            dlog('export', `G-code ready: ${gc.length} blocks, ${gcContent.length} bytes`);
+            dlog('export', `G-code ready: ${gc.length} blocks`);
+            return gc.join('\n');
+        }
+
+        async saveGC(gcContent, name) {
             if (typeof window.showSaveFilePicker === 'function') {
                 try {
                     const handle = await window.showSaveFilePicker({
-                        suggestedName: 'engrave.gc',
+                        suggestedName: name,
                         types: [{ description: 'G-code files', accept: { 'text/plain': ['.gc', '.nc', '.gcode'] } }]
                     });
                     const writable = await handle.createWritable();
@@ -2577,13 +2799,13 @@
                 } catch (err) {
                     if (err.name !== 'AbortError') {
                         dwarn('export', 'file picker failed, downloading instead', err);
-                        this.downloadGC(gcContent);
+                        this.downloadGC(gcContent, name);
                     } else {
                         dlog('export', 'cancelled by user');
                     }
                 }
             } else {
-                this.downloadGC(gcContent);
+                this.downloadGC(gcContent, name);
             }
         }
 
@@ -2627,10 +2849,12 @@
             const lines = [];
             const bounds = this.getBounds(obj);
             const modeLabel = obj.mode === 'engrave' ? 'Engrave' : 'Cut';
+            const top = S.peak(obj), cut = S.usesSections(obj);
             lines.push(`; --- Layer: ${obj.name} (${obj.type}) ---`);
-            lines.push(`; Speed: ${fmt(obj.speed)}, Power: ${fmt(obj.power)}`);
+            lines.push(`; Speed: ${fmt(top.speed)}, Power: ${fmt(top.power)}`);
+            if (cut) lines.push(`; Shade sections, darkest first: ${obj.shades.map(p => `${fmt(p)}%`).join(', ')}`);
             lines.push(`; Mode: ${modeLabel}`);
-            if (obj.presetName) lines.push(`; Preset: ${obj.presetName}`);
+            if (obj.presetName && !cut) lines.push(`; Preset: ${obj.presetName}`);
             if ((obj.passes || 1) > 1) lines.push(`; Passes: ${obj.passes || 1}`);
             lines.push(`; Bounds: X${fmt(bounds.x1)} Y${fmt(bounds.y1)} to X${fmt(bounds.x2)} Y${fmt(bounds.y2)}`);
             lines.push('G00 G17 G40 G21 G54');
@@ -2638,7 +2862,7 @@
             lines.push('; Constant Laser Power Mode');
             lines.push('S0');
             lines.push('M3');
-            lines.push(`; ${obj.type} @ ${fmt(obj.speed)} mm/min, ${fmt(obj.power)}% power`);
+            lines.push(`; ${obj.type} @ ${fmt(top.speed)} mm/min, ${fmt(top.power)}% power`);
             lines.push('; Air assist / laser power relay on');
             lines.push('M8');
             const body = imageRange && obj.type === 'image'
@@ -2659,6 +2883,15 @@
             if (obj.type === 'text') return this.generateTextMoves(obj);
             if (obj.type === 'polyline') return this.generatePolylineMoves(obj);
             if (obj.type === 'vector') return this.generateVectorMoves(obj);
+            if (obj.type === 'shadetest') {
+                const lines = [];
+                for (const part of this.shadeTestParts(obj)) {
+                    // Text ends with M5: switch the laser mode back on, at zero power.
+                    lines.push(`; ${part.type === 'text' ? `Label ${part.text}` : `${fmt(part.power)}% ${fmt(part.speed)} mm/min`}`, 'M3 S0');
+                    for (const line of await this.generateObjectMoves(part)) lines.push(line);
+                }
+                return lines;
+            }
             return [];
         }
 
@@ -2886,6 +3119,11 @@
             return lines;
         }
 
+        // Dots are burned from the dithered copy, everything else from the greys.
+        imageSource(o) {
+            return o.engraveMode === 'grayscale' || o.engraveMode === 'sections' ? (o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
+        }
+
         generateImageMoves(obj, range, estimateOnly = false) {
             const pauseRow = !range && obj.pauseAtSplit ? imageSessionRange(obj, 1).end : -1;
             return new Promise((resolve, reject) => {
@@ -2908,6 +3146,7 @@
                     
                     const lines = [];
                     const pwrOn = Math.round(obj.power * 10); // Standard GRBL S0-S1000 scale
+                    const sections = S && S.usesSections(obj) ? obj.shades.map(p => Math.round(p * 10)) : null;
                     const f = fmt(obj.speed);
                     const passes = estimateOnly ? 1 : (obj.passes || 1);
                     let scanDistance = 0;
@@ -2977,7 +3216,10 @@
                                     sVal = 0;
                                 } else {
                                     const gray = 0.299 * rVal + 0.587 * gVal + 0.114 * bVal;
-                                    if (obj.engraveMode === 'grayscale') {
+                                    if (sections) {
+                                        // Each section of the greys burns at its own power.
+                                        sVal = sections[S.shadeIndex(gray, sections.length)];
+                                    } else if (obj.engraveMode === 'grayscale') {
                                         // Map 0-255 grayscale (white to black) to 0-pwrOn S scale
                                         sVal = Math.round(pwrOn * (1 - gray / 255));
                                     } else {
@@ -3055,7 +3297,7 @@
                     } catch (error) { reject(error); }
                 };
                 img.onerror = reject;
-                img.src = obj.engraveMode === 'grayscale' ? (obj.grayscaleHref || obj.href) : (obj.ditheredHref || obj.href);
+                img.src = this.imageSource(obj);
             });
         }
 
@@ -3075,6 +3317,7 @@
 
         // Feed time in seconds; image pixels are measured asynchronously below.
         estimateObjectSeconds(obj) {
+            if (obj.type === 'shadetest') return this.shadeTestParts(obj).reduce((sum, p) => sum + this.estimateObjectSeconds(p), 0);
             if (!Number.isFinite(obj.speed) || obj.speed <= 0 ||
                 !Number.isFinite(obj.power) || obj.power <= 0) return null;
             const w = Math.abs(obj.width || 0), h = Math.abs(obj.height || 0);
@@ -3113,9 +3356,9 @@
 
         estimateImageSeconds(obj) {
             if (!this.imageTimeCache) this.imageTimeCache = new WeakMap();
-            const href = obj.engraveMode === 'grayscale' ? (obj.grayscaleHref || obj.href) : (obj.ditheredHref || obj.href);
+            const href = this.imageSource(obj);
             const key = JSON.stringify([obj.x, obj.y, obj.width, obj.height, obj.rotation,
-                obj.power, obj.speed, obj.passes, obj.engraveMode, this.bed.x, this.bed.y]);
+                obj.power, obj.shades, obj.speed, obj.passes, obj.engraveMode, this.bed.x, this.bed.y]);
             const cached = this.imageTimeCache.get(obj);
             if (cached && cached.key === key && cached.href === href) return cached.promise;
             const snapshot = { ...obj, pauseAtSplit: false };
@@ -3129,7 +3372,8 @@
         async updateTimeEstimate() {
             if (!this.dom.timeEstimate) return;
             const revision = this.timeEstimateRevision = (this.timeEstimateRevision || 0) + 1;
-            const visible = this.objects.filter(o => !['hidden', 'off'].includes(S.state(o)));
+            let visible = this.objects.filter(o => !['hidden', 'off'].includes(S.state(o)));
+            if (visible.some(o => o.type !== 'shadetest')) visible = visible.filter(o => o.type !== 'shadetest');
             if (visible.some(o => o.type === 'image')) this.dom.timeEstimate.textContent = 'Calculating estimated time…';
             const results = await Promise.all(visible.map(async obj => {
                 if (S.needs(obj).length) return null;
@@ -3186,16 +3430,21 @@
         objectToSVG(o) {
             const rt = this.rotAttr(o);
             if (o.type === 'vector') return this.vectorToSVG(o, rt);
+            if (o.type === 'shadetest') return this.shadeTestToSVG(o, rt);
 
             if (o.type === 'image') {
-                const imgHref = o.engraveMode === 'grayscale' ? (o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
+                const imgHref = this.imageSource(o);
                 const bounds = `x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}"`;
                 // Older projects flattened dither transparency to white. Recover the
                 // original alpha from their retained grayscale image when displaying.
-                const restoreAlpha = o.engraveMode !== 'grayscale' && !o.ditherAlphaPreserved && o.grayscaleHref;
+                const restoreAlpha = imgHref !== o.grayscaleHref && !o.ditherAlphaPreserved && o.grayscaleHref;
                 const maskId = `image-alpha-${o.id}`;
                 const mask = restoreAlpha ? `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" ${bounds} style="mask-type:alpha"><image ${bounds} href="${o.grayscaleHref}"/></mask></defs>` : '';
-                return `${mask}<image class="cad-object" ${bounds} href="${imgHref}" style="filter:grayscale(1)"${restoreAlpha ? ` mask="url(#${maskId})"` : ''}${rt} data-id="${o.id}"/>`;
+                // Discrete filter steps match shadeIndex(); unburned sections show white.
+                const cut = S.usesSections(o);
+                const greys = cut ? o.shades.map((p, i) => p === 0 ? 1 : fmt(i / (o.shades.length - 1))).join(' ') : '';
+                const filter = cut ? `<defs><filter id="shades-${o.id}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${['R', 'G', 'B'].map(c => `<feFunc${c} type="discrete" tableValues="${greys}"/>`).join('')}</feComponentTransfer></filter></defs>` : '';
+                return `${mask}${filter}<image class="cad-object" ${bounds} href="${imgHref}" style="filter:${cut ? `url(#shades-${o.id})` : 'grayscale(1)'}"${restoreAlpha ? ` mask="url(#${maskId})"` : ''}${rt} data-id="${o.id}"/>`;
             }
 
             const isSel = o.id === this.selectedId;
@@ -3301,6 +3550,7 @@
                 case 'polyline': return `<svg ${attrs}><polyline points="3 21 9 3 15 21 21 9"/></svg>`;
                 case 'image': return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
                 case 'vector': return `<svg ${attrs}><path d="M4 20c4-1 6-6 8-10s4-6 8-6"/><circle cx="4" cy="20" r="1.5"/><circle cx="20" cy="4" r="1.5"/></svg>`;
+                case 'shadetest': return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/><rect x="15" y="3" width="6" height="18" fill="currentColor"/></svg>`;
                 default: return `<svg ${attrs}><circle cx="12" cy="12" r="3"/></svg>`;
             }
         }
@@ -3574,12 +3824,14 @@
                 if (obj) {
                     obj[cmd.prop] = cmd.oldVal;
                     if (cmd.prop === 'text' || cmd.prop === 'fontSize') this.measureTextObject(obj);
+                    if (cmd.prop === 'test') this.sizeShadeTest(obj);
                 }
             } else if (type === 'unproperty') {
                 const obj = this.objects.find(o => o.id === cmd.objId);
                 if (obj) {
                     obj[cmd.prop] = cmd.newVal;
                     if (cmd.prop === 'text' || cmd.prop === 'fontSize') this.measureTextObject(obj);
+                    if (cmd.prop === 'test') this.sizeShadeTest(obj);
                 }
             } else if (type === 'preset') {
                 const obj = this.objects.find(o => o.id === cmd.objId);
@@ -4039,7 +4291,7 @@
         // Footprints of everything on the board, in board coordinates. Imported SVGs
         // use their drawn shapes, not the file's page, so margins don't block holes.
         boardItems() {
-            return this.objects.filter(o => o.visible !== false).map(o => this.footprint(o)).filter(b => b.w > 0 || b.h > 0);
+            return this.objects.filter(o => o.visible !== false && o.type !== 'shadetest').map(o => this.footprint(o)).filter(b => b.w > 0 || b.h > 0);
         }
 
         footprint(o) {

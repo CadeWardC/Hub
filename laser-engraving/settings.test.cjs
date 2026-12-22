@@ -103,3 +103,55 @@ test('emptying a number box unsets it', () => {
     assert.equal(read('passes', ''), undefined);
     assert.equal(read('passes', '2.7'), 2);
 });
+
+test('shade sections need a speed and a power each; 0 means unburned', () => {
+    const pic = { type: 'image', engraveMode: 'sections', shades: S.blankShades(4), power: 40, speed: null };
+    assert.deepEqual(pic.shades, [null, null, null, 0]);
+    assert.equal(S.state(pic), 'needs');
+    pic.shades = [70, null, 20, 0];
+    pic.speed = 3000;
+    assert.equal(S.state(pic), 'needs');
+    pic.shades = [70, 40, 20, 0];
+    assert.equal(S.state(pic), 'ready');
+    assert.equal(S.state({ ...pic, speed: null }), 'needs');
+    assert.equal(S.state({ ...pic, shades: [0, 0, 0, 0] }), 'off');
+    assert.deepEqual(S.evenShades([60, null, null, 0]), [60, 40, 20, 0]);
+    assert.equal(S.evenShades([null, null, 0]), null);
+    assert.deepEqual(S.resizeShades([60, 40, 20, 0], 3), [60, null, 0]);
+    assert.deepEqual([0, 63, 64, 127, 128, 255].map(g => S.shadeIndex(g, 4)), [0, 0, 1, 1, 2, 3]);
+});
+
+test('a shade test is filled in from numbers used for filling, never from a cut', () => {
+    const t = S.testDefaults({ power: 50, speed: 3000, passes: 2 });
+    assert.deepEqual(S.testGrid(t), { powers: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50], speeds: [3000] });
+    assert.equal(t.passes, 2);
+    assert.deepEqual(S.testGrid(S.testDefaults(null)).speeds, [2000, 4000, 6000]);
+    assert.equal(S.testGrid({ ...t, to: null }), null);
+    assert.equal(S.fillNumbers({ type: 'rect', mode: 'cut', power: 90, speed: 200 }), null);
+    assert.equal(S.fillNumbers({ type: 'image', engraveMode: 'sections', shades: [55, null, 0], speed: 2000 }).power, 55);
+});
+
+test('a shade test burns every patch, turned or not, and stays out of the job', async () => {
+    const app = Object.create(CADApp.prototype);
+    const files = [];
+    Object.assign(app, { bed: { x: 200, y: 200 }, board: null, dom: {}, selectedId: null, focusNumbers() {},
+        measureTextObject(o) { o.width = 5; o.height = 3; }, generateTextMoves: () => ['M5'],
+        downloadGC: (text, name) => files.push({ text, name }) });
+    const test1 = { id: 1, name: 'T', type: 'shadetest', mode: 'engrave', x: 20, y: 60, rotation: 0,
+        test: { from: 10, to: 30, steps: 3, slow: 1000, fast: 2000, rows: 2, passes: 1, patch: 8 } };
+    app.sizeShadeTest(test1);
+    app.objects = [test1];
+    await app.exportGC();
+    assert.equal(files[0].name, 'shade-test.gc');
+    for (const s of ['S100 F1000', 'S200 F1000', 'S300 F1000', 'S100 F2000', 'S200 F2000', 'S300 F2000']) assert.ok(files[0].text.includes(s), s);
+    // Every patch stays inside the test's own footprint when it is turned.
+    const turned = { ...test1, rotation: 30 }, box = app.rotatedBBox(turned);
+    for (const p of app.shadeTestParts(turned)) {
+        const b = app.rotatedBBox(p);
+        assert.ok(b.x >= box.x - 0.01 && b.y >= box.y - 0.01 && b.x + b.w <= box.x + box.w + 0.01 && b.y + b.h <= box.y + box.h + 0.01);
+    }
+    app.objects.push({ id: 2, name: 'A', type: 'rect', x: 5, y: 5, width: 10, height: 10, mode: 'cut', power: 50, speed: 500, passes: 1 });
+    await app.exportGC();
+    assert.equal(files[1].name, 'engrave.gc');
+    assert.doesNotMatch(files[1].text, /shadetest/);
+});
