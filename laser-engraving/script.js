@@ -82,6 +82,7 @@
     const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline', 'vector'];
     const BOARD_KEY = 'laserEngraving_board';
     const V = window.LaserVector;
+    const S = window.LaserSettings;
     const ROT_HANDLE_GAP = 24;   // screen px between the top edge and the rotate grip
     const ROT_SNAP_DEG = 15;     // Shift-drag rotation increment
 
@@ -163,7 +164,6 @@
     }
 
     const views = {
-        welcome: document.getElementById('onboarding-welcome'),
         size: document.getElementById('onboarding-size'),
         main: document.getElementById('app-main')
     };
@@ -189,17 +189,12 @@
         if (saved) {
             showMain(saved);
         } else {
-            showView('welcome');
+            openSizeView();
         }
         bindEvents();
     }
 
     function bindEvents() {
-        document.getElementById('btn-start').addEventListener('click', () => {
-            showView('size');
-            setTimeout(() => inputs.x.focus(), 100);
-        });
-
         document.getElementById('btn-save-size').addEventListener('click', handleSaveSize);
 
         [inputs.x, inputs.y].forEach(input => {
@@ -208,16 +203,19 @@
             });
         });
 
-        document.getElementById('btn-reset').addEventListener('click', () => {
-            if (confirm('Reset bed size and restart onboarding?')) {
-                localStorage.removeItem(STORAGE_KEY);
-                if (cadApp) { cadApp.destroy(); cadApp = null; }
-                inputs.x.value = '';
-                inputs.y.value = '';
-                errorMsg.classList.add('hidden');
-                showView('welcome');
-            }
-        });
+        document.getElementById('btn-reset').addEventListener('click', openSizeView);
+        document.getElementById('btn-cancel-size').addEventListener('click', () => showView('main'));
+    }
+
+    // First run, and later "Change" beside the build plate size. The open job is kept.
+    function openSizeView() {
+        const now = cadApp ? cadApp.laser : null;
+        inputs.x.value = now ? fmt(now.x) : '';
+        inputs.y.value = now ? fmt(now.y) : '';
+        errorMsg.classList.add('hidden');
+        document.getElementById('btn-cancel-size').classList.toggle('hidden', !now);
+        showView('size');
+        inputs.x.focus();
     }
 
     function handleSaveSize() {
@@ -268,7 +266,7 @@
     const BOARD_DEFAULTS = {
         // plates: tile with build plates side by side instead of a board of size w x h.
         active: false, plates: false, w: 1219.2, h: 609.6, holeD: 3, gap: 6, edge: 5, marginX: 5,
-        holePower: 100, holeSpeed: 300, holePasses: 3, checkPower: 1, checkSpeed: 600,
+        holePower: null, holeSpeed: null, holePasses: 3, holesSet: false, checkPower: 1, checkSpeed: 600,
         // Stop at each alignment point and after the cut outline until the laser's button is pressed (M0).
         pause: true
     };
@@ -278,9 +276,11 @@
             if (raw && typeof raw === 'object') {
                 const out = { ...BOARD_DEFAULTS };
                 for (const k of Object.keys(BOARD_DEFAULTS)) {
-                    if (k === 'active' || k === 'plates' || k === 'pause') out[k] = typeof raw[k] === 'boolean' ? raw[k] : BOARD_DEFAULTS[k];
+                    if (typeof BOARD_DEFAULTS[k] === 'boolean') out[k] = typeof raw[k] === 'boolean' ? raw[k] : BOARD_DEFAULTS[k];
                     else if (Number.isFinite(raw[k]) && raw[k] >= 0) out[k] = raw[k];
                 }
+                // Older versions filled in 100% and 300 mm/min by themselves.
+                if (!out.holesSet && out.holePower === 100 && out.holeSpeed === 300) out.holePower = out.holeSpeed = null;
                 return out;
             }
         } catch (_e) {}
@@ -304,19 +304,6 @@
     }
     function saveBoardJob(job) {
         try { localStorage.setItem(BOARD_KEY, JSON.stringify(job)); } catch (_e) {}
-    }
-
-    // Starting laser settings per SVG colour. Colours never store power, so these
-    // are only a first guess: the user sets real values from a test on their wood.
-    function defaultVectorOp(kind, color) {
-        if (kind === 'fill') {
-            if (color === '#ffffff') return { op: 'off', power: 20, speed: 4000, passes: 1, interval: 0.1 };
-            const tone = { '#ff8000': 20, '#0000ff': 30, '#000000': 50 }[color] || 30;
-            return { op: 'fill', power: tone, speed: 4000, passes: 1, interval: 0.1 };
-        }
-        if (color === '#ff0000') return { op: 'line', power: 100, speed: 300, passes: 1, interval: 0.1 };
-        if (color === '#ffffff') return { op: 'off', power: 20, speed: 2000, passes: 1, interval: 0.1 };
-        return { op: 'line', power: 20, speed: 2000, passes: 1, interval: 0.1 };
     }
 
     function colorName(c) {
@@ -347,12 +334,10 @@
             this.objects = [];
             this.selectedId = null;
             this.nextId = 1;
-            this.propTab = 'dimensions';
-            this.posOpen = false;
+            this.openSections = new Set();   // folded sections left open in the item card
             this.objModalId = null;
             this.presetDialogTab = 'single';
             this.presetDialogMode = 'cut';
-            this.presetManageMode = false;
             this.presetEditing = null;   // {mode, name} of the preset being edited
 
             this.isDragging = false;
@@ -409,14 +394,11 @@
                 timeEstimate: document.getElementById('time-estimate'),
                 timeEstimateMissing: document.getElementById('time-estimate-missing'),
                 layersList: document.getElementById('layers-list'),
-                layersPanel: document.getElementById('layers-panel'),
-                layersToggle: document.getElementById('layers-toggle'),
-                presetsArea: document.querySelector('.presets-area'),
-                propertiesTabs: document.getElementById('properties-tabs'),
-                toolRotate: document.getElementById('tool-rotate'),
-                toolAlign: document.getElementById('tool-align'),
-                rotateFlyout: document.getElementById('rotate-flyout'),
-                alignFlyout: document.getElementById('align-flyout'),
+                exportBtn: document.getElementById('tool-export'),
+                exportStatus: document.getElementById('export-status'),
+                stepNumbers: document.getElementById('step-numbers'),
+                canvasHint: document.getElementById('canvas-hint'),
+                presetModal: document.getElementById('preset-modal'),
                 objModal: document.getElementById('obj-modal'),
                 objModalName: document.getElementById('obj-modal-name'),
                 objModalType: document.getElementById('obj-modal-type'),
@@ -428,10 +410,7 @@
                 toolBtns: document.querySelectorAll('.tool-btn[data-tool]'),
                 imageInput: document.getElementById('image-input'),
                 projectInput: document.getElementById('project-input'),
-                presetList: document.getElementById('preset-list'),
                 presetAdd: document.getElementById('preset-add'),
-                presetDropdown: document.getElementById('preset-dropdown'),
-                presetRemove: document.getElementById('preset-remove'),
                 presetDialog: document.getElementById('preset-dialog'),
                 presetBulkText: document.getElementById('preset-bulk-text'),
                 presetSingleForm: document.getElementById('preset-single-form'),
@@ -440,7 +419,6 @@
                 presetSinglePower: document.getElementById('preset-single-power'),
                 presetSingleSpeed: document.getElementById('preset-single-speed'),
                 presetSinglePasses: document.getElementById('preset-single-passes'),
-                presetManage: document.getElementById('preset-manage'),
                 presetManageList: document.getElementById('preset-manage-list'),
                 layerContextMenu: document.getElementById('layer-context-menu'),
                 presetSave: document.getElementById('preset-save'),
@@ -502,11 +480,11 @@
 
             this.on(document.getElementById('tool-zoom-in'), 'click', () => {
                 const rect = this.dom.canvasArea.getBoundingClientRect();
-                this.zoomAt(rect.width / 2, rect.height / 2, 1.25);
+                this.zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 1.25);
             });
             this.on(document.getElementById('tool-zoom-out'), 'click', () => {
                 const rect = this.dom.canvasArea.getBoundingClientRect();
-                this.zoomAt(rect.width / 2, rect.height / 2, 0.8);
+                this.zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, 0.8);
             });
             this.on(document.getElementById('tool-fit'), 'click', () => {
                 this.fitToView();
@@ -541,7 +519,9 @@
             this.on(tileInput, 'cancel', () => this.openBoardDialog());
             // Sits over the canvas: keep its presses from drawing or panning.
             const removeBoard = document.getElementById('remove-board');
-            for (const type of ['mousedown', 'pointerdown', 'touchstart', 'dblclick']) this.on(removeBoard, type, e => e.stopPropagation());
+            for (const el of [removeBoard, document.getElementById('view-controls')]) {
+                for (const type of ['mousedown', 'pointerdown', 'touchstart', 'dblclick']) this.on(el, type, e => e.stopPropagation());
+            }
             this.on(removeBoard, 'click', () => this.removeBoard());
             this.on(document.getElementById('board-modal-close'), 'click', () => this.closeBoardDialog());
             this.on(this.dom.boardModal, 'mousedown', (e) => {
@@ -571,24 +551,20 @@
             this.on(window, 'keydown', (e) => this.onKeyDown(e));
             this.on(window, 'keyup', (e) => this.onKeyUp(e));
 
-            // Properties panel (delegated)
+            // The selected item's settings. This element lives inside its card in
+            // the list, so its events must not reach the list's own handlers.
             this.on(this.dom.panelBody, 'input', (e) => this.onPropInput(e));
-            this.on(this.dom.panelBody, 'click', (e) => this.onPropChange(e));
-            this.on(this.dom.propertiesTabs, 'click', (e) => this.onPropChange(e));
-
-            // Rotate / align toolbar flyouts
-            this.on(this.dom.toolRotate, 'click', () => this.toggleFlyout(this.dom.rotateFlyout, this.dom.toolRotate));
-            this.on(this.dom.toolAlign, 'click', () => this.toggleFlyout(this.dom.alignFlyout, this.dom.toolAlign));
-            this.on(this.dom.rotateFlyout, 'click', (e) => this.onPropChange(e));
-            this.on(this.dom.rotateFlyout, 'input', (e) => this.onPropInput(e));
-            this.on(this.dom.alignFlyout, 'click', (e) => this.onPropChange(e));
-            this.on(window, 'mousedown', (e) => {
-                for (const [flyout, btn] of [[this.dom.rotateFlyout, this.dom.toolRotate], [this.dom.alignFlyout, this.dom.toolAlign]]) {
-                    if (!flyout.classList.contains('hidden') && !flyout.contains(e.target) && !btn.contains(e.target)) {
-                        flyout.classList.add('hidden');
-                    }
-                }
-            });
+            this.on(this.dom.panelBody, 'click', (e) => { e.stopPropagation(); this.onPropChange(e); });
+            for (const type of ['dblclick', 'contextmenu']) this.on(this.dom.panelBody, type, e => e.stopPropagation());
+            // Leaving a number box shows the value that is really stored.
+            this.on(this.dom.panelBody, 'focusout', (e) => this.showStoredNumber(e.target));
+            // "toggle" doesn't bubble: catch it on the way down.
+            this.on(this.dom.panelBody, 'toggle', (e) => {
+                const id = e.target.dataset.section;
+                if (!id || !e.target.isConnected) return;
+                this.openSections[e.target.open ? 'add' : 'delete'](id);
+                if (id === 'sessions') this.renderSelection();
+            }, true);
 
             // Layers panel (delegated)
             this.on(this.dom.layersList, 'click', (e) => this.onLayerClick(e));
@@ -605,11 +581,6 @@
                     this.hideLayerContextMenu();
                 }
             });
-            this.on(this.dom.layersToggle, 'click', () => {
-                const collapsed = this.dom.layersPanel.classList.toggle('collapsed');
-                this.dom.layersToggle.title = collapsed ? 'Show layers panel' : 'Hide layers panel';
-            });
-
             // Object info modal
             this.on(this.dom.objModalClose, 'click', () => this.closeObjModal());
             this.on(this.dom.objModal, 'mousedown', (e) => {
@@ -630,15 +601,6 @@
                 this.renderLayersPanel();
             });
 
-            // Mode toggle
-            document.querySelectorAll('.mode-btn').forEach(btn => {
-                this.on(btn, 'click', () => {
-                    this.mode = btn.dataset.mode;
-                    document.querySelectorAll('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === this.mode));
-                    this.renderPresets();
-                });
-            });
-
             // Presets
             if (this.dom.presetAdd) {
                 this.on(this.dom.presetAdd, 'click', () => this.showPresetDialog());
@@ -649,18 +611,17 @@
             if (this.dom.presetCancel) {
                 this.on(this.dom.presetCancel, 'click', () => this.cancelPresetDialog());
             }
-            if (this.dom.presetRemove) {
-                this.on(this.dom.presetRemove, 'click', () => this.removeSelectedPreset());
-            }
-            if (this.dom.presetDropdown) {
-                this.on(this.dom.presetDropdown, 'change', (e) => this.applyPreset(e.target.value));
-            }
             document.querySelectorAll('.preset-dialog-tab').forEach(btn => {
                 this.on(btn, 'click', () => this.setPresetDialogTab(btn.dataset.presetTab));
             });
-            if (this.dom.presetManage) {
-                this.on(this.dom.presetManage, 'click', () => this.togglePresetManage());
-            }
+            this.on(document.getElementById('open-presets'), 'click', () => this.openPresets());
+            this.on(document.getElementById('preset-modal-close'), 'click', () => this.closePresets());
+            this.on(this.dom.presetModal, 'mousedown', (e) => {
+                if (e.target === this.dom.presetModal) this.closePresets();
+            });
+            this.on(window, 'keydown', (e) => {
+                if (e.key === 'Escape' && !this.dom.presetModal.classList.contains('hidden')) this.closePresets();
+            });
             if (this.dom.presetManageList) {
                 this.on(this.dom.presetManageList, 'click', (e) => this.onPresetManageClick(e));
             }
@@ -816,9 +777,10 @@
                         mode: 'engrave',
                         pxWidth: dw,
                         pxHeight: dh,
-                        power: 40,
-                        speed: 1500
+                        power: null,
+                        speed: null
                     });
+                    this.focusNumbers(this.objects[this.objects.length - 1]);
                 };
                 img.src = ev.target.result;
             };
@@ -880,8 +842,10 @@
                         fontSize: 10,
                         width: 0,
                         height: 0,
-                        mode: this.mode
+                        mode: 'engrave'
                     });
+                    this.setTool('select');
+                    this.focusNumbers(this.objects[this.objects.length - 1]);
                 }
                 this.setTool('select');
                 e.preventDefault();
@@ -1011,6 +975,7 @@
 
         onMouseUp(e) {
             if (!this.isDragging) return;
+            let drawn = null;
 
             if (this.dragType === 'draw' && this.tempObject) {
                 const t = this.tempObject;
@@ -1025,7 +990,9 @@
                         stroke: '#ffffff',
                         strokeWidth: 1,
                         mode: t.mode
-                    }, true);
+                    });
+                    drawn = this.objects[this.objects.length - 1];
+                    this.setTool('select');
                 }
                 this.tempObject = null;
                 this.renderTempObject();
@@ -1083,6 +1050,7 @@
             this.drawShapeType = null;
             this.dom.canvasArea.classList.remove('is-panning');
             this.clearGuides();
+            if (drawn) this.focusNumbers(drawn);
         }
 
         onWheel(e) {
@@ -1456,11 +1424,13 @@
         // ---------- OBJECT MANAGEMENT ----------
 
         addObject(props, skipUndo) {
-            const typeLabel = { rect: 'Rectangle', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG' };
+            const typeLabel = { rect: 'Box', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG' };
             const base = typeLabel[props.type] || 'Object';
             let count = 1;
             while (this.objects.some(o => o.name === base + ' ' + count)) count++;
-            const obj = { ...props, id: this.nextId++, mode: props.mode || this.mode, name: props.name || (base + ' ' + count), visible: true, passes: props.passes || 1, presetName: props.presetName || '', rotation: normalizeAngle(props.rotation || 0) };
+            const obj = { ...props, id: this.nextId++, mode: props.mode || this.mode, name: props.name || (base + ' ' + count), visible: true,
+                power: props.power == null ? null : props.power, speed: props.speed == null ? null : props.speed,
+                passes: props.passes || 1, presetName: props.presetName || '', rotation: normalizeAngle(props.rotation || 0) };
             if (props.type === 'text') {
                 this.measureTextObject(obj);
             }
@@ -1515,7 +1485,9 @@
                 return;
             }
 
-            if (e.target.tagName === 'INPUT') return;
+            if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
+            // Nor may keys act on the job behind an open dialog.
+            if (document.querySelector('.obj-modal-overlay:not(.hidden)') || views.main.classList.contains('hidden')) return;
 
             if (e.key === 'v' || e.key === 'V' || e.key === 'Escape') {
                 this.setTool('select');
@@ -1569,7 +1541,7 @@
         // ---------- OBJECT INFO MODAL ----------
 
         objTypeLabel(obj) {
-            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Rectangle', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing' };
+            const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Box', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing' };
             return typeLabels[obj.type] || 'Object';
         }
 
@@ -1597,204 +1569,225 @@
             this.dom.objModal.classList.add('hidden');
         }
 
-        // ---------- TOOLBAR FLYOUTS ----------
+        // ---------- READY TO EXPORT? ----------
 
-        toggleFlyout(flyout, btn) {
-            const wasHidden = flyout.classList.contains('hidden');
-            this.dom.rotateFlyout.classList.add('hidden');
-            this.dom.alignFlyout.classList.add('hidden');
-            if (!wasHidden) return;
-            const rect = btn.getBoundingClientRect();
-            flyout.style.left = `${rect.right + 8}px`;
-            flyout.style.top = `${rect.top}px`;
-            flyout.classList.remove('hidden');
-            if (flyout === this.dom.rotateFlyout) this.updatePropInputs();
+        // What the export would do now: needs = visible items still missing a
+        // number (they block it), ready = items that will burn.
+        readiness() {
+            const needs = [], ready = [];
+            for (const o of this.objects) {
+                const st = S.state(o);
+                if (st === 'needs') needs.push(o);
+                else if (st === 'ready') ready.push(o);
+            }
+            const over = this.board ? [] : ready.concat(needs).filter(o => {
+                const b = this.footprint(o);
+                return b.x < -0.01 || b.y < -0.01 || b.x + b.w > this.bed.x + 0.01 || b.y + b.h > this.bed.y + 0.01;
+            });
+            return { needs, ready, over };
         }
 
-        // ---------- PROPERTIES PANEL ----------
+        needsText(needs) {
+            return needs.length === 1 ? `“${needs[0].name}” still needs power and speed.`
+                : `${needs.length} items still need power and speed.`;
+        }
 
+        // Labels in the list and the export step, patched in place so typing in
+        // a number box never loses focus.
+        updateReadiness() {
+            if (!this.dom.exportBtn) return;
+            const { needs, ready, over } = this.readiness();
+            for (const el of this.dom.layersList.querySelectorAll('.layer-item')) {
+                const o = this.objects.find(x => x.id === Number(el.dataset.id));
+                const label = el.querySelector('.item-state');
+                if (!o || !label) continue;
+                const st = S.state(o), left = S.needs(o).length;
+                const on = o.type === 'vector' ? o.ops.filter(op => op.op !== 'off') : [o];
+                label.className = `item-state ${st}`;
+                label.textContent = st === 'hidden' ? 'Hidden, not exported'
+                    : st === 'off' ? 'Nothing to burn'
+                    : st === 'needs' ? (on.length > 1 ? `${left} of ${on.length} colours need numbers` : 'Needs numbers')
+                    : on.length > 1 ? `${on.length} colours set`
+                    : `${fmt(on[0].power)}% at ${fmt(on[0].speed)} mm/min${(on[0].passes || 1) > 1 ? ` × ${on[0].passes}` : ''}`;
+            }
+            this.dom.panelBody.querySelectorAll('[data-required]').forEach(el => el.classList.toggle('needs', !(parseFloat(el.value) > 0)));
+            this.dom.exportBtn.classList.toggle('blocked', needs.length > 0);
+            this.dom.exportBtn.disabled = !needs.length && !ready.length;
+            this.dom.exportBtn.textContent = needs.length ? 'Set the missing numbers'
+                : this.board ? 'Choose a position to export' : 'Export G-code';
+            this.dom.exportStatus.textContent = needs.length ? this.needsText(needs)
+                : !ready.length ? 'Add something to burn first.'
+                : `${ready.length} item${ready.length === 1 ? '' : 's'} ready with your numbers.`;
+            this.dom.exportStatus.className = `export-status ${needs.length ? 'needs' : ready.length ? 'ready' : ''}`;
+            const warn = document.getElementById('export-warning');
+            warn.textContent = over.length ? `${over.length === 1 ? `“${over[0].name}” goes` : `${over.length} items go`} past the edge of the build plate.` : '';
+            this.dom.stepNumbers.classList.toggle('hidden', !this.objects.length);
+            this.dom.canvasHint.classList.toggle('hidden', this.objects.length > 0);
+        }
+
+        // Open an item's card and put the cursor in its first empty number box.
+        focusNumbers(obj) {
+            if (!obj) return;
+            if (this.selectedId !== obj.id) this.selectObject(obj.id);
+            const el = Array.from(this.dom.panelBody.querySelectorAll('[data-required]')).find(x => !(parseFloat(x.value) > 0));
+            if (!el) return;
+            el.scrollIntoView({ block: 'center' });
+            el.focus();
+        }
+
+        // Typed text -> stored value: null when a power or speed box is empty or
+        // zero, undefined when the text should be ignored.
+        readNumber(key, text) {
+            const v = parseFloat(text);
+            if (key === 'power' || key === 'speed') return v > 0 ? Math.min(v, key === 'power' ? 100 : 100000) : null;
+            if (!Number.isFinite(v)) return undefined;
+            if (key === 'passes') return Math.max(1, Math.min(100, Math.floor(v)));
+            return Math.max(0.02, Math.min(2, v)); // interval
+        }
+
+        showStoredNumber(el) {
+            const obj = this.objects.find(o => o.id === this.selectedId);
+            if (!obj || !el.dataset || !el.dataset.num) return;
+            const from = obj.type === 'vector' ? obj.ops[Number(el.dataset.vl)] : obj;
+            const v = from && from[el.dataset.num];
+            el.value = v == null ? '' : fmt(v);
+        }
+
+        // Power, speed, passes, job and preset of one item, as a single undo step.
+        changeNumbers(obj, patch) {
+            const cmd = { type: 'preset', objId: obj.id, oldPreset: obj.presetName, oldPower: obj.power, oldSpeed: obj.speed, oldMode: obj.mode, oldPasses: obj.passes };
+            Object.assign(obj, patch);
+            this.pushUndo(Object.assign(cmd, { newPreset: obj.presetName, newPower: obj.power, newSpeed: obj.speed, newMode: obj.mode, newPasses: obj.passes }));
+            this.renderObjects();
+            this.renderSelection();
+        }
+
+        // ---------- ITEM CARD ----------
+
+        // Number boxes for one item, or for one colour (i) of an SVG.
+        numbersHTML(n, i) {
+            const box = (key, label, attrs, required) => `
+                <label class="num-field"><span>${label}</span>
+                    <input type="number" inputmode="decimal" ${attrs} data-num="${key}"${required ? ' data-required placeholder="Set this"' : ''}
+                        ${i == null ? `id="prop-${key}"` : `data-vl="${i}" data-vk="${key}"`} value="${n[key] == null ? '' : fmt(n[key])}"></label>`;
+            return `<div class="num-grid">
+                ${box('power', 'Power (%)', 'min="0" max="100" step="any"', true)}
+                ${box('speed', 'Speed (mm/min)', 'min="0" step="any"', true)}
+                ${box('passes', 'Passes', 'min="1" step="1"')}
+                ${i != null && n.op === 'fill' ? box('interval', 'Line gap (mm)', 'min="0.02" max="2" step="0.01"') : ''}
+            </div>`;
+        }
+
+        // "Use a preset" list; nothing when no preset fits this job.
+        presetSelectHTML(modes, current, attrs) {
+            const groups = modes.filter(m => (this.presets[m] || []).length).map(m =>
+                `<optgroup label="${m === 'cut' ? 'Lines and cuts' : 'Fills and pictures'}">${this.presets[m].map((p, k) =>
+                    `<option value="${m}:${k}"${current && current === p.name ? ' selected' : ''}>${escapeHtml(p.name)}: ${fmt(p.power || 0)}% at ${fmt(p.speed || 0)}</option>`).join('')}</optgroup>`);
+            return groups.length ? `<select class="preset-pick" aria-label="Use a preset" ${attrs}><option value="">Use a preset…</option>${groups.join('')}</select>` : '';
+        }
+
+        vectorNumbersHTML(obj) {
+            return obj.layers.map((L, i) => {
+                const op = obj.ops[i];
+                const choices = L.kind === 'fill' ? [['fill', 'Fill in'], ['line', 'Outline'], ['off', "Don't burn"]] : [['line', 'Trace line'], ['off', "Don't burn"]];
+                const same = obj.ops.filter(o => o.op === op.op).length > 1;
+                return `
+                <div class="vec-layer${op.op === 'off' ? ' off' : ''}">
+                    <div class="vec-layer-head">
+                        <span class="vec-swatch" style="background:${L.color}"></span>
+                        <strong>${escapeHtml(colorName(L.color))} ${L.kind === 'fill' ? 'shapes' : 'lines'}</strong>
+                    </div>
+                    <div class="prop-mode-toggle">${choices.map(([v, t]) =>
+                        `<button class="prop-mode-btn${op.op === v ? ' active' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
+                    ${op.op === 'off' ? '' : `
+                    ${this.numbersHTML(op, i)}
+                    ${this.presetSelectHTML([op.op === 'fill' ? 'engrave' : 'cut'], op.presetName, `data-vl="${i}" data-vk="preset"`)}
+                    <div class="card-links">
+                        ${same ? `<button class="link-btn" data-card-act="copy" data-vl="${i}">Use for all ${op.op === 'fill' ? 'filled' : 'line'} colours</button>` : ''}
+                        <button class="link-btn" data-card-act="save-preset" data-vl="${i}">Save as preset</button>
+                    </div>`}
+                </div>`;
+            }).join('');
+        }
+
+        // Settings of the selected item. The element sits inside its card in the
+        // list (renderLayersPanel puts it there): numbers first, the rest folded.
         updatePropertiesPanel() {
-            const activeTab = this.propTab || 'dimensions';
-            this.syncPropTabs();
-            if (this.dom.presetsArea) this.dom.presetsArea.classList.toggle('hidden', activeTab !== 'presets');
-            this.dom.panelBody.classList.toggle('hidden', activeTab === 'presets');
-            if (activeTab === 'presets') return;
-
             const obj = this.objects.find(o => o.id === this.selectedId);
             if (!obj) {
-                this.dom.panelBody.innerHTML = '<p class="panel-hint">Select an object to edit its properties.</p>';
+                this.dom.panelBody.innerHTML = '';
                 return;
             }
-            let presetOptions = '<option value="">Custom</option>';
-            // Only offer presets matching the object's current mode (images always engrave).
-            const presetModes = obj.type === 'image' ? ['engrave'] : [obj.mode === 'engrave' ? 'engrave' : 'cut'];
-            presetModes.forEach(m => {
-                const list = this.presets[m] || [];
-                if (list.length) {
-                    presetOptions += `<optgroup label="${m.charAt(0).toUpperCase() + m.slice(1)}">`;
-                    list.forEach((p, i) => {
-                        const sel = obj.presetName === p.name && obj.mode === m ? ' selected' : '';
-                        presetOptions += `<option value="${m}:${i}"${sel}>${escapeHtml(p.name)}</option>`;
-                    });
-                    presetOptions += '</optgroup>';
-                }
-            });
-            let textFields = '';
-            if (obj.type === 'text') {
-                textFields = `
-                    <div class="prop-row">
-                        <label>Text</label>
-                        <input type="text" id="prop-text" value="${escapeHtml(obj.text || '')}">
-                    </div>
-                    <div class="prop-row">
-                        <label>Font Size (mm)</label>
-                        <input type="number" id="prop-fontsize" step="0.5" value="${fmt(obj.fontSize || 10)}">
-                    </div>`;
-            }
-            let dimFields = '';
-            let posCollapse = '';
-            if (obj.type === 'polyline') {
-                const ptCount = obj.points ? obj.points.length : 0;
-                dimFields = `
-                    <div class="prop-row">
-                        <label>Points</label>
-                        <input type="text" value="${ptCount}" disabled>
-                    </div>`;
+            const section = (id, title, body) => `
+                <details class="item-section" data-section="${id}"${this.openSections.has(id) ? ' open' : ''}>
+                    <summary>${title}</summary><div class="item-section-body">${body}</div>
+                </details>`;
+            const field = (id, label, value, attrs) => `<div class="prop-row"><label for="${id}">${label}</label><input type="number" id="${id}" step="0.1" value="${fmt(value)}" ${attrs || ''}></div>`;
+            const toggle = (attr, current, choices) => `<div class="prop-mode-toggle">${choices.map(([v, t]) =>
+                `<button class="prop-mode-btn${current === v ? ' active' : ''}" data-${attr}="${v}">${t}</button>`).join('')}</div>`;
+
+            let numbers;
+            if (obj.type === 'vector') {
+                numbers = (obj.warnings || []).map(w => `<p class="needs-note">${escapeHtml(w)}</p>`).join('') + this.vectorNumbersHTML(obj);
             } else {
-                dimFields = `
-                    <div class="prop-row">
-                        <label>Width</label>
-                        <input type="number" id="prop-w" step="0.1" value="${fmt(obj.width)}"${obj.type === 'text' ? ' disabled' : ''}>
-                    </div>
-                    <div class="prop-row">
-                        <label>Length</label>
-                        <input type="number" id="prop-h" step="0.1" value="${fmt(obj.height)}"${obj.type === 'text' ? ' disabled' : ''}>
-                    </div>
-                    ${obj.type === 'image' ? '<p class="panel-hint">Proportions locked. Changing width or length updates both.</p>' : ''}
-                    ${obj.type === 'vector' ? `<p class="panel-hint">Proportions locked. Scale ${fmt(obj.width / obj.natW * 100)}% of the file's own size${Math.abs(obj.width / obj.natW - 1) > 0.0005 ? ' — files made to size should stay at 100%' : ''}.</p>` : ''}`;
-                posCollapse = `
-                    <div class="prop-collapse${this.posOpen ? ' open' : ''}">
-                        <button class="prop-collapse-toggle" data-toggle-pos>
-                            <span>Position (X, Y)</span>
-                            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                <polyline points="6 9 12 15 18 9"/>
-                            </svg>
-                        </button>
-                        ${this.posOpen ? `
-                        <div class="prop-collapse-body">
-                            <div class="prop-row">
-                                <label>X</label>
-                                <input type="number" id="prop-x" step="0.1" value="${fmt(obj.x)}">
-                            </div>
-                            <div class="prop-row">
-                                <label>Y</label>
-                                <input type="number" id="prop-y" step="0.1" value="${fmt(obj.y)}">
-                            </div>
-                        </div>` : ''}
-                    </div>`;
+                const shape = obj.type === 'rect' || obj.type === 'ellipse';
+                numbers = `
+                    ${obj.type === 'text' ? `
+                    <div class="prop-row"><label for="prop-text">Text</label><input type="text" id="prop-text" value="${escapeHtml(obj.text || '')}"></div>
+                    ${field('prop-fontsize', 'Letter size (mm)', obj.fontSize || 10)}` : ''}
+                    ${shape ? toggle('set-mode', obj.mode, [['cut', 'Outline'], ['engrave', 'Fill in']]) : ''}
+                    ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Shades of grey']]) : ''}
+                    ${this.numbersHTML(obj)}
+                    ${this.presetSelectHTML(obj.type === 'image' ? ['engrave'] : shape ? [obj.mode === 'engrave' ? 'engrave' : 'cut'] : ['cut', 'engrave'], obj.presetName, 'id="prop-preset"')}
+                    <div class="card-links"><button class="link-btn" data-card-act="save-preset">Save as preset</button></div>`;
             }
 
-            const modeAndPreset = `
-                    ${obj.type === 'image' ? '' : `
-                    <div class="prop-row">
-                        <div class="prop-mode-toggle">
-                            <button class="prop-mode-btn${obj.mode === 'cut' ? ' active' : ''}" data-set-mode="cut">Cut</button>
-                            <button class="prop-mode-btn${obj.mode === 'engrave' ? ' active' : ''}" data-set-mode="engrave">Engrave</button>
-                        </div>
-                    </div>`}
-                    <div class="prop-row">
-                        <select id="prop-preset">${presetOptions}</select>
-                    </div>`;
+            const locked = obj.type === 'text' ? 'disabled' : '';
+            const scale = obj.type === 'vector' ? obj.width / obj.natW : 1;
+            const size = section('size', 'Size and position', `
+                ${obj.type === 'polyline' ? '' : `
+                <div class="field-pair">${field('prop-w', 'Width (mm)', obj.width, locked)}${field('prop-h', 'Length (mm)', obj.height, locked)}</div>
+                ${Math.abs(scale - 1) > 0.0005 ? `<p class="panel-hint">${fmt(scale * 100)}% of the file's own size.</p>` : ''}
+                <div class="field-pair">${field('prop-x', 'From left (mm)', obj.x)}${field('prop-y', 'From top (mm)', obj.y)}</div>`}
+                ${field('prop-rotation', 'Turned (degrees)', normalizeAngle(obj.rotation || 0))}
+                <div class="rot-quick">
+                    <button class="rot-btn" data-rotate="-90">↺ 90°</button>
+                    <button class="rot-btn" data-rotate="90">↻ 90°</button>
+                    <button class="rot-btn" data-rotate-reset="1">Straighten</button>
+                </div>
+                <div class="align-grid" role="group" aria-label="Move to the edge or middle of the build plate">
+                    ${[['left', 'Left'], ['hcenter', 'Centre'], ['right', 'Right'], ['top', 'Back'], ['vcenter', 'Middle'], ['bottom', 'Front']].map(([a, t]) => `<button class="align-btn" data-align="${a}">${t}</button>`).join('')}
+                </div>`);
 
-            const tab = this.propTab || 'dimensions';
-            let tabContent = '';
-            if (tab === 'dimensions') {
-                tabContent = `
-                <div class="prop-section">
-                    ${obj.type === 'vector' ? `<p class="panel-hint">${obj.layers.length} colour${obj.layers.length === 1 ? '' : 's'}${obj.fileName ? ' from ' + escapeHtml(obj.fileName) : ''}. Set cut, fill and power for each colour on the Laser Settings tab.</p>${(obj.warnings || []).map(w => `<p class="panel-hint">${escapeHtml(w)}</p>`).join('')}` : modeAndPreset}
-                    ${textFields}
-                    ${dimFields}
-                    ${posCollapse}
-                    ${obj.type === 'image' ? `
-                    <div class="prop-row">
-                        <label for="outline-padding">Outline padding (mm)</label>
-                        <input id="outline-padding" type="number" min="0" max="100" step="0.1" value="2">
-                    </div>
-                    <div class="prop-row">
-                        <label for="outline-threshold">White background threshold</label>
-                        <input id="outline-threshold" type="number" min="1" max="255" step="1" value="245">
-                    </div>
-                    <p class="panel-hint">Traces the outer subject edge. Uses transparency when available; otherwise removes pixels lighter than the threshold. Lower it to remove more background. Photos may need background removal first.</p>
-                    <button class="prop-mode-btn" id="btn-outline">Outline picture</button>
-                    <p class="panel-hint" id="outline-status" role="status">Creates separate editable paths. Set their laser power before exporting.</p>
-                    <h3>Two engraving sessions</h3>
-                    <div class="prop-row">
-                        <label for="prop-session-split">Top section (%)</label>
-                        <input id="prop-session-split" type="number" min="1" max="99" step="1" required value="${fmt(obj.sessionSplit || 50)}">
-                    </div>
-                    <p class="panel-hint">Split from top to bottom along the picture’s own orientation. 50% makes two equal sections, rounded to complete scan rows. The dashed gold line shows the split.</p>
-                    <div class="prop-row"><label for="prop-pause-split">Pause at split</label><input id="prop-pause-split" type="checkbox"${obj.pauseAtSplit ? ' checked' : ''}></div>
-                    <p class="panel-hint">Optional pause in the main export, at this split on each pass. Laser turns off until resumed. Uses M0; Falcon SD-card button resume is unverified. Test a small job first. Keep power on and the material in place.</p>
-                    <div class="prop-row"><button class="prop-mode-btn" data-export-session="1">Download session 1 · Top</button></div>
-                    <div class="prop-row"><button class="prop-mode-btn" data-export-session="2">Download session 2 · Bottom</button></div>
-                    <p class="panel-hint" id="session-status" role="status">Exports only this image. Keep the material and work origin unchanged between sessions. Download both files with the same settings. Outlines export separately through the main export button.</p>
-                    ` : ''}
-                </div>`;
-            } else if (obj.type === 'vector') {
-                tabContent = this.vectorLayersHTML(obj);
-            } else {
-                tabContent = `
-                <div class="prop-section">
-                    ${obj.type === 'image' ? `
-                    <div class="prop-row">
-                        <label>Engrave Style</label>
-                        <div class="prop-mode-toggle">
-                            <button class="prop-mode-btn${obj.engraveMode === 'dither' ? ' active' : ''}" data-set-style="dither">Dither</button>
-                            <button class="prop-mode-btn${obj.engraveMode === 'grayscale' ? ' active' : ''}" data-set-style="grayscale">Grayscale</button>
-                        </div>
-                    </div>
-                    ` : `
-                    <div class="prop-row">
-                        <label>Mode</label>
-                        <div class="prop-mode-toggle">
-                            <button class="prop-mode-btn${obj.mode === 'cut' ? ' active' : ''}" data-set-mode="cut">Cut</button>
-                            <button class="prop-mode-btn${obj.mode === 'engrave' ? ' active' : ''}" data-set-mode="engrave">Engrave</button>
-                        </div>
-                    </div>
-                    `}
-                    <div class="prop-row">
-                        <label>Preset</label>
-                        <select id="prop-preset">${presetOptions}</select>
-                    </div>
-                    <div class="prop-row">
-                        <label>Power (%)</label>
-                        <input type="number" id="prop-power" step="0.1" value="${fmt(typeof obj.power === 'number' ? obj.power : 0)}">
-                    </div>
-                    <div class="prop-row">
-                        <label>Speed (mm/min)</label>
-                        <input type="number" id="prop-speed" step="0.1" value="${fmt(typeof obj.speed === 'number' ? obj.speed : 0)}">
-                    </div>
-                    <div class="prop-row">
-                        <label>Passes</label>
-                        <input type="number" id="prop-passes" min="1" step="1" value="${obj.passes || 1}">
-                    </div>
-                </div>`;
-            }
+            const picture = obj.type !== 'image' ? '' : section('outline', 'Trace around the picture', `
+                <div class="field-pair">
+                    ${field('outline-padding', 'Gap (mm)', 2, 'min="0" max="100"')}
+                    ${field('outline-threshold', 'White cut-off', 245, 'min="1" max="255"').replace('step="0.1"', 'step="1"')}
+                </div>
+                <p class="panel-hint">Adds a separate line around the subject, for cutting it out. Lower the white cut-off to remove more background.</p>
+                <button class="btn-quiet" id="btn-outline">Make outline</button>
+                <p class="panel-hint" id="outline-status" role="status"></p>`) + section('sessions', 'Engrave in two sessions', `
+                <div class="prop-row">
+                    <label for="prop-session-split">Top section (%)</label>
+                    <input id="prop-session-split" type="number" min="1" max="99" step="1" required value="${fmt(obj.sessionSplit || 50)}">
+                </div>
+                <p class="panel-hint">The dashed gold line shows the split. Download both files with the same settings and keep the material in place.</p>
+                <button class="btn-quiet" data-export-session="1">Download session 1 (top)</button>
+                <button class="btn-quiet" data-export-session="2">Download session 2 (bottom)</button>
+                <p class="panel-hint" id="session-status" role="status">These files hold only this picture.</p>
+                <label class="board-check"><input id="prop-pause-split" type="checkbox"${obj.pauseAtSplit ? ' checked' : ''}> Or pause at the split in the normal export</label>
+                <p class="panel-hint">The laser turns off until you resume it (M0). Falcon SD-card button resume is unverified: test a small job first and keep the power on.</p>`);
 
             this.dom.panelBody.innerHTML = `
-                ${tabContent}
-                <div class="prop-divider"></div>
-                <button class="btn-danger" id="btn-delete">Delete Object</button>
-            `;
+                <div class="item-numbers">${numbers}</div>
+                ${size}${picture}
+                <div class="card-links card-end">
+                    <button class="link-btn" data-card-act="duplicate">Duplicate</button>
+                    <button class="link-btn danger" id="btn-delete">Delete</button>
+                </div>`;
+            this.updateReadiness();
         }
 
-        syncPropTabs() {
-            const tab = this.propTab || 'dimensions';
-            if (!this.dom.propertiesTabs) return;
-            this.dom.propertiesTabs.querySelectorAll('.prop-tab-btn').forEach(btn => {
-                btn.classList.toggle('active', btn.dataset.propTab === tab);
-            });
-        }
 
         updatePropInputs() {
             const obj = this.objects.find(o => o.id === this.selectedId);
@@ -1803,20 +1796,12 @@
             const y = document.getElementById('prop-y');
             const w = document.getElementById('prop-w');
             const h = document.getElementById('prop-h');
-            const pwr = document.getElementById('prop-power');
-            const spd = document.getElementById('prop-speed');
-            const name = document.getElementById('prop-name');
-            const passes = document.getElementById('prop-passes');
             const text = document.getElementById('prop-text');
             const fontSize = document.getElementById('prop-fontsize');
             if (x) x.value = fmt(obj.x);
             if (y) y.value = fmt(obj.y);
             if (w) w.value = fmt(obj.width);
             if (h) h.value = fmt(obj.height);
-            if (pwr) pwr.value = fmt(typeof obj.power === 'number' ? obj.power : 0);
-            if (spd) spd.value = fmt(typeof obj.speed === 'number' ? obj.speed : 0);
-            if (name) name.value = obj.name || '';
-            if (passes) passes.value = obj.passes || 1;
             if (text) text.value = obj.text || '';
             if (fontSize) fontSize.value = fmt(obj.fontSize || 10);
             const rotation = document.getElementById('prop-rotation');
@@ -1835,38 +1820,21 @@
                 return;
             }
             const id = e.target.id;
-            if (id === 'prop-name') {
-                const oldName = obj.name;
-                obj.name = e.target.value;
-                this.pushUndo({ type: 'property', objId: obj.id, prop: 'name', oldVal: oldName, newVal: obj.name });
-                this.renderLayersPanel();
+            if (id === 'prop-preset') {
+                const [mode, idx] = e.target.value.split(':');
+                const p = (this.presets[mode] || [])[Number(idx)];
+                this.changeNumbers(obj, p
+                    ? { presetName: p.name, power: p.power, speed: p.speed, passes: p.passes || 1, ...(obj.type === 'image' ? {} : { mode }) }
+                    : { presetName: '' });
+                this.updatePropertiesPanel();
                 return;
             }
-            if (id === 'prop-preset') {
-                const val = e.target.value;
-                const oldPreset = obj.presetName;
-                const oldPower = obj.power;
-                const oldSpeed = obj.speed;
-                const oldMode = obj.mode;
-                const oldPasses = obj.passes;
-                if (val) {
-                    const [mode, idxStr] = val.split(':');
-                    const idx = parseInt(idxStr, 10);
-                    const preset = this.presets[mode][idx];
-                    if (preset) {
-                        obj.presetName = preset.name;
-                        obj.power = preset.power;
-                        obj.speed = preset.speed;
-                        if (preset.passes) obj.passes = preset.passes;
-                        if (obj.type !== 'image') obj.mode = mode;
-                    }
-                } else {
-                    obj.presetName = '';
-                }
-                this.pushUndo({ type: 'preset', objId: obj.id, oldPreset, oldPower, oldSpeed, oldMode, oldPasses, newPreset: obj.presetName, newPower: obj.power, newSpeed: obj.speed, newMode: obj.mode, newPasses: obj.passes });
-                this.updatePropertiesPanel();
-                this.renderObjects();
-                this.renderLayersPanel();
+            if (id === 'prop-power' || id === 'prop-speed' || id === 'prop-passes') {
+                const key = id.slice(5), v = this.readNumber(key, e.target.value);
+                if (v === undefined || v === obj[key]) return;
+                this.changeNumbers(obj, { [key]: v, presetName: '' });
+                const preset = document.getElementById('prop-preset');
+                if (preset) preset.value = '';
                 return;
             }
             if (id === 'prop-text') {
@@ -1903,7 +1871,7 @@
             }
             const val = parseFloat(e.target.value);
             if (!isFinite(val)) return;
-            const propMap = { 'prop-x': 'x', 'prop-y': 'y', 'prop-w': 'width', 'prop-h': 'height', 'prop-power': 'power', 'prop-speed': 'speed', 'prop-passes': 'passes', 'prop-session-split': 'sessionSplit' };
+            const propMap = { 'prop-x': 'x', 'prop-y': 'y', 'prop-w': 'width', 'prop-h': 'height', 'prop-session-split': 'sessionSplit' };
             const prop = propMap[id];
             if (!prop) return;
             if ((obj.type === 'image' || obj.type === 'vector') && (id === 'prop-w' || id === 'prop-h')) {
@@ -1924,9 +1892,6 @@
             const oldVal = obj[prop];
             if (id === 'prop-w') obj.width = Math.max(0.1, val);
             else if (id === 'prop-h') obj.height = Math.max(0.1, val);
-            else if (id === 'prop-power') obj.power = Math.max(0, val);
-            else if (id === 'prop-speed') obj.speed = Math.max(0, val);
-            else if (id === 'prop-passes') obj.passes = Math.max(1, Math.floor(val));
             else if (id === 'prop-session-split') obj.sessionSplit = Math.max(1, Math.min(99, Math.round(val)));
             else obj[prop] = val;
             this.pushUndo({ type: 'property', objId: obj.id, prop, oldVal, newVal: obj[prop] });
@@ -1937,8 +1902,26 @@
         onPropChange(e) {
             const vopBtn = e.target.closest ? e.target.closest('[data-vop]') : null;
             if (vopBtn) {
-                const obj = this.objects.find(o => o.id === this.selectedId);
-                if (obj && obj.type === 'vector') this.setVectorOps(obj, Number(vopBtn.dataset.vl), { op: vopBtn.dataset.vop });
+                const obj = this.objects.find(o => o.id === this.selectedId), i = Number(vopBtn.dataset.vl);
+                if (obj && obj.type === 'vector' && obj.ops[i].op !== vopBtn.dataset.vop) {
+                    this.setVectorOps(obj, obj.ops.map((op, k) => k === i ? S.switchOp(op, vopBtn.dataset.vop) : op));
+                }
+                return;
+            }
+            const act = e.target.dataset.cardAct;
+            if (act) {
+                const obj = this.objects.find(o => o.id === this.selectedId), i = Number(e.target.dataset.vl) || 0;
+                if (!obj) return;
+                if (act === 'duplicate') { this.duplicateLayer(obj.id); return; }
+                const from = obj.type === 'vector' ? obj.ops[i] : obj;
+                if (!S.isSet(from)) { this.focusNumbers(obj); return; }
+                if (act === 'copy') {
+                    this.setVectorOps(obj, obj.ops.map(op => op.op === from.op ? { ...from } : op));
+                } else if (act === 'save-preset') {
+                    const fill = obj.type === 'vector' ? from.op === 'fill' : obj.mode === 'engrave';
+                    this.openPresets();
+                    this.showPresetDialog({ mode: fill ? 'engrave' : 'cut', power: from.power, speed: from.speed, passes: from.passes || 1 });
+                }
                 return;
             }
             if (e.target.id === 'prop-pause-split') {
@@ -1960,18 +1943,6 @@
             }
             if (e.target.id === 'btn-delete') {
                 this.deleteSelected();
-                return;
-            }
-            const tabBtn = e.target.closest ? e.target.closest('.prop-tab-btn') : null;
-            if (tabBtn) {
-                this.propTab = tabBtn.dataset.propTab;
-                this.updatePropertiesPanel();
-                this.renderSelection();
-                return;
-            }
-            if (e.target.closest && e.target.closest('[data-toggle-pos]')) {
-                this.posOpen = !this.posOpen;
-                this.updatePropertiesPanel();
                 return;
             }
             const rotBtn = e.target.closest ? e.target.closest('.rot-btn') : null;
@@ -2005,12 +1976,10 @@
                     this.renderObjects();
                 }
                 const newMode = e.target.dataset.setMode;
-                if (newMode && obj.type !== 'image') {
-                    const oldMode = obj.mode;
-                    obj.mode = newMode;
-                    this.pushUndo({ type: 'property', objId: obj.id, prop: 'mode', oldVal: oldMode, newVal: newMode });
+                if (newMode && obj.type !== 'image' && newMode !== obj.mode) {
+                    // Outline and fill need different numbers: start them empty.
+                    this.changeNumbers(obj, { mode: newMode, power: null, speed: null, passes: 1, presetName: '' });
                     this.updatePropertiesPanel();
-                    this.renderObjects();
                 }
                 return;
             }
@@ -2069,7 +2038,7 @@
                         obj.x + (p.x - margin) * step, obj.y + (p.y - margin) * step));
                     const outline = { id: this.nextId++, type: 'polyline', points,
                         x: 0, y: 0, width: 0, height: 0, rotation: 0, visible: true,
-                        mode: 'cut', power: 0, speed: obj.speed || 1500, passes: 1, presetName: '',
+                        mode: 'cut', power: null, speed: null, passes: 1, presetName: '',
                         name: `${obj.name} outline${paths.length > 1 ? ' ' + (added.length + 1) : ''}` };
                     this.objects.push(outline);
                     added.push(this.snapshotObject(outline));
@@ -2102,42 +2071,38 @@
         }
 
         renderPresets() {
-            if (!this.dom.presetDropdown) return;
-            const list = this.presets[this.mode] || [];
-            let html = '<option value="">Select a preset...</option>';
-            for (let i = 0; i < list.length; i++) {
-                const p = list[i];
-                const label = `${escapeHtml(p.name || 'Unnamed')} LP:${fmt(p.power || 0)} LS:${fmt(p.speed || 0)}${(p.passes || 1) > 1 ? ` ×${p.passes}` : ''}`;
-                html += `<option value="${i}">${label}</option>`;
-            }
-            this.dom.presetDropdown.innerHTML = html;
-            if (this.dom.presetRemove) {
-                this.dom.presetRemove.classList.toggle('hidden', list.length === 0);
-            }
-            if (this.presetManageMode) this.renderPresetManageList();
+            this.renderPresetManageList();
         }
 
-        showPresetDialog() {
-            if (!this.dom.presetDialog) return;
+        openPresets() {
+            this.dom.presetModal.classList.remove('hidden');
+            this.renderPresets();
+        }
+
+        closePresets() {
+            this.cancelPresetDialog();
+            this.dom.presetModal.classList.add('hidden');
+            this.updatePropertiesPanel();
+        }
+
+        // from = numbers to start with (saving an item's own numbers).
+        showPresetDialog(from) {
             this.presetEditing = null;
             this.dom.presetDialog.classList.remove('hidden');
-            if (this.dom.presetBulkText) this.dom.presetBulkText.value = '';
+            this.dom.presetBulkText.value = '';
             this.dom.presetSingleName.value = '';
-            this.dom.presetSinglePower.value = '';
-            this.dom.presetSingleSpeed.value = '';
-            this.dom.presetSinglePasses.value = '1';
-            this.setPresetDialogTab(this.presetDialogTab || 'single');
+            this.dom.presetSinglePower.value = from ? fmt(from.power) : '';
+            this.dom.presetSingleSpeed.value = from ? fmt(from.speed) : '';
+            this.dom.presetSinglePasses.value = from ? String(from.passes) : '1';
+            if (from) {
+                this.presetDialogMode = from.mode;
+                document.querySelectorAll('[data-preset-mode]').forEach(b => b.classList.toggle('active', b.dataset.presetMode === from.mode));
+            }
+            this.setPresetDialogTab(from ? 'single' : this.presetDialogTab || 'single');
         }
 
         // ---------- PRESET MANAGEMENT ----------
 
-        togglePresetManage() {
-            this.presetManageMode = !this.presetManageMode;
-            if (this.dom.presetsArea) this.dom.presetsArea.classList.toggle('managing', this.presetManageMode);
-            this.dom.presetManage.classList.toggle('active', this.presetManageMode);
-            this.dom.presetManage.title = this.presetManageMode ? 'Done editing' : 'Edit presets';
-            if (this.presetManageMode) this.renderPresetManageList();
-        }
 
         renderPresetManageList() {
             if (!this.dom.presetManageList) return;
@@ -2145,7 +2110,7 @@
             for (const mode of ['cut', 'engrave']) {
                 const list = this.presets[mode] || [];
                 if (!list.length) continue;
-                html += `<div class="preset-manage-group">${mode === 'cut' ? 'Cut' : 'Engrave'}</div>`;
+                html += `<div class="preset-manage-group">${mode === 'cut' ? 'Lines and cuts' : 'Fills and pictures'}</div>`;
                 list.forEach((p, i) => {
                     html += `
                     <div class="preset-manage-item" data-mode="${mode}" data-index="${i}">
@@ -2159,9 +2124,9 @@
                 });
             }
             if (!html) {
-                html = '<p class="panel-hint">No presets yet. Use + to add one.</p>';
+                html = '<p class="panel-hint">None saved yet. Add numbers that worked in a test, then pick them for any item.</p>';
             } else {
-                html += '<button class="btn-danger preset-clear-btn" id="preset-clear">Clear All Presets</button>';
+                html += '<button class="btn-danger preset-clear-btn" id="preset-clear">Delete all presets</button>';
             }
             this.dom.presetManageList.innerHTML = html;
         }
@@ -2221,7 +2186,7 @@
             const passes = Math.max(1, parseInt(this.dom.presetSinglePasses.value, 10) || 1);
             const problems = [];
             if (!name) problems.push('Name is required.');
-            if (!isFinite(power) || power < 0 || power > 100) problems.push('Power must be between 0 and 100.');
+            if (!isFinite(power) || power <= 0 || power > 100) problems.push('Power must be above 0 and at most 100.');
             if (!isFinite(speed) || speed <= 0) problems.push('Speed must be a positive number.');
             if (problems.length) {
                 alert(problems.join('\n'));
@@ -2287,33 +2252,7 @@
             alert(msg);
         }
 
-        removeSelectedPreset() {
-            const idx = parseInt(this.dom.presetDropdown ? this.dom.presetDropdown.value : -1, 10);
-            if (isNaN(idx) || idx < 0) return;
-            this.presets[this.mode].splice(idx, 1);
-            this.savePresets();
-            this.renderPresets();
-        }
 
-        applyPreset(indexStr) {
-            const idx = parseInt(indexStr, 10);
-            if (isNaN(idx)) return;
-            const preset = this.presets[this.mode][idx];
-            if (!preset) return;
-            const obj = this.objects.find(o => o.id === this.selectedId);
-            if (obj) {
-                obj.presetName = preset.name;
-                obj.power = preset.power;
-                obj.speed = preset.speed;
-                if (preset.passes) obj.passes = preset.passes;
-                if (obj.type !== 'image') {
-                    obj.mode = this.mode;
-                }
-                dlog('presets', `applied "${preset.name}" to "${obj.name}"`, { power: preset.power, speed: preset.speed, passes: preset.passes });
-                this.updatePropertiesPanel();
-                this.renderObjects();
-            }
-        }
 
         // ---------- PROJECT SAVE / OPEN ----------
 
@@ -2324,9 +2263,10 @@
                 savedAt: new Date().toISOString(),
                 bed: { x: this.laser.x, y: this.laser.y },
                 board: this.board ? { x: this.board.x, y: this.board.y, ...(this.boardJob.plates ? { plates: true } : {}) } : null,
-                mode: this.mode,
                 view: { scale: this.scale, offset: { x: this.offset.x, y: this.offset.y } },
                 nextId: this.nextId,
+                // Every number in this file was set by the user (see S.clearOldGuesses).
+                numbersSet: true,
                 objects: this.objects.map(o => this.snapshotObject(o))
             }, null, 2);
         }
@@ -2493,6 +2433,9 @@
                 if (o.type === 'text') this.measureTextObject(o);
             });
 
+            const cleared = data.numbersSet ? 0 : this.objects.filter(o => S.clearOldGuesses(o)).length;
+            this.objects.forEach(o => { if (o.type === 'vector') this.syncVectorPower(o); });
+
             const maxId = this.objects.reduce((m, o) => Math.max(m, Number(o.id) || 0), 0);
             this.nextId = Math.max(Number(data.nextId) || 0, maxId + 1);
 
@@ -2503,12 +2446,6 @@
             this.dragObject = null;
             this.isDragging = false;
             this.cancelPolyline();
-
-            if (data.mode === 'cut' || data.mode === 'engrave') {
-                this.mode = data.mode;
-                document.querySelectorAll('.mode-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === this.mode));
-                this.renderPresets();
-            }
 
             const view = data.view;
             if (view && isFinite(view.scale) && view.scale > 0 && view.offset && isFinite(view.offset.x) && isFinite(view.offset.y)) {
@@ -2523,6 +2460,9 @@
             this.render();
             dlog('open', `applied: ${this.objects.length} objects, nextId=${this.nextId}, bed ${this.bed.x}x${this.bed.y}`,
                 this.objects.map(o => `${o.id}:${o.type}${o.rotation ? '@' + fmt(o.rotation) + '°' : ''}`));
+            if (cleared) {
+                alert(`This project is from an older version that filled in power and speed by itself. Those numbers were removed from ${cleared} item${cleared === 1 ? '' : 's'}: set your own before exporting.`);
+            }
         }
 
         markDirty() {
@@ -2563,7 +2503,7 @@
             try {
                 const obj = this.snapshotObject(selected);
                 obj.sessionSplit = Number(splitInput.value);
-                if (!(obj.power > 0 && obj.speed > 0)) throw new Error('Set the image’s laser power and speed before downloading.');
+                if (S.needs(obj).length) throw new Error('Set the image’s laser power and speed before downloading.');
                 const range = imageSessionRange(obj, session);
                 const body = await this.objectToGC(obj, range);
                 const content = [
@@ -2586,23 +2526,18 @@
         }
 
         async exportGC() {
+            const { needs, ready } = this.readiness();
+            if (needs.length) {
+                this.focusNumbers(needs[0]);
+                return;
+            }
             if (this.board) {
                 this.openBoardDialog();
                 return;
             }
-            const validObjects = this.objects.filter(o => o.visible !== false && typeof o.power === 'number' && typeof o.speed === 'number' && o.power > 0 && o.speed > 0);
-            dlog('export', `${validObjects.length} of ${this.objects.length} objects are exportable`,
-                this.objects.map(o => ({
-                    name: o.name, type: o.type, mode: o.mode,
-                    rotation: fmt(o.rotation || 0),
-                    power: o.power, speed: o.speed, visible: o.visible !== false,
-                    skipped: !(o.visible !== false && o.power > 0 && o.speed > 0)
-                })));
-            if (validObjects.length === 0) {
-                dwarn('export', 'nothing to export — objects need power > 0 and speed > 0');
-                alert('No objects with power and speed settings to export.');
-                return;
-            }
+            const validObjects = ready;
+            if (validObjects.length === 0) return;
+            dlog('export', `${validObjects.length} of ${this.objects.length} objects will burn`, validObjects.map(o => ({ name: o.name, power: o.power, speed: o.speed })));
             let gc = [];
             gc.push('; Header');
             gc.push('G21 ; mm');
@@ -3194,10 +3129,10 @@
         async updateTimeEstimate() {
             if (!this.dom.timeEstimate) return;
             const revision = this.timeEstimateRevision = (this.timeEstimateRevision || 0) + 1;
-            const visible = this.objects.filter(o => o.visible !== false);
+            const visible = this.objects.filter(o => !['hidden', 'off'].includes(S.state(o)));
             if (visible.some(o => o.type === 'image')) this.dom.timeEstimate.textContent = 'Calculating estimated time…';
             const results = await Promise.all(visible.map(async obj => {
-                if (!Number.isFinite(obj.speed) || obj.speed <= 0 || !Number.isFinite(obj.power) || obj.power <= 0) return null;
+                if (S.needs(obj).length) return null;
                 try { return obj.type === 'image' ? await this.estimateImageSeconds(obj) : this.estimateObjectSeconds(obj); }
                 catch (_) { return 'failed'; }
             }));
@@ -3209,12 +3144,12 @@
             const duration = rounded < 60 ? `${rounded}s` : rounded < 3600
                 ? `${Math.floor(rounded / 60)}m ${rounded % 60}s`
                 : `${Math.floor(rounded / 3600)}h ${Math.floor(rounded % 3600 / 60)}m`;
-            this.dom.timeEstimate.textContent = visible.length === 0 ? 'Add items to estimate time'
-                : missing === visible.length ? 'Choose a preset or set power and speed'
+            this.dom.timeEstimate.textContent = visible.length === 0 ? ''
+                : missing === visible.length ? 'Time shows once numbers are set'
                 : failed === visible.length ? 'Could not estimate image time'
                 : `${missing || failed ? 'Partial estimate' : 'Estimated time'}: ~${duration}`;
             this.dom.timeEstimateMissing.textContent = [
-                missing ? `${missing} item${missing === 1 ? '' : 's'} excluded: set power and speed.` : '',
+                missing && missing < visible.length ? `Without the ${missing} item${missing === 1 ? '' : 's'} that need${missing === 1 ? 's' : ''} numbers.` : '',
                 failed ? `${failed} image${failed === 1 ? '' : 's'} could not be read.` : '',
                 visible.some(o => o.type === 'image' && o.pauseAtSplit) ? 'Manual pause time is not included.' : ''
             ].filter(Boolean).join(' ');
@@ -3224,6 +3159,7 @@
             this.objects.forEach(o => { if (o.type === 'vector') this.syncVectorPower(o); });
             const svg = this.objects.filter(o => o.visible !== false).map(o => this.objectToSVG(o)).join('');
             this.dom.objectsLayer.innerHTML = svg;
+            this.updateReadiness();
             this.scheduleBoardPlan();
             clearTimeout(this.timeEstimateTimer);
             this.timeEstimateRevision = (this.timeEstimateRevision || 0) + 1;
@@ -3321,7 +3257,7 @@
             const stemTop = by - ROT_HANDLE_GAP / this.scale;
 
             let svg = `<g${rt} pointer-events="none">`;
-            if (obj.type === 'image' && (this.propTab || 'dimensions') === 'dimensions' && Math.round(obj.height / 0.1) >= 2) {
+            if (obj.type === 'image' && (this.openSections.has('sessions') || obj.pauseAtSplit) && Math.round(obj.height / 0.1) >= 2) {
                 const split = imageSessionRange(obj, 1).end;
                 const sy = obj.y + split * 0.1;
                 svg += `<line x1="${fmt(obj.x)}" y1="${fmt(sy)}" x2="${fmt(obj.x + obj.width)}" y2="${fmt(sy)}" stroke="#d4a853" stroke-width="${fmt(2 / this.scale)}" stroke-dasharray="${fmt(6 / this.scale)} ${fmt(4 / this.scale)}"/>`;
@@ -3371,26 +3307,31 @@
 
         renderLayersPanel() {
             if (!this.dom.layersList) return;
-            const list = this.objects.slice().reverse();
             let html = '';
-            for (const o of list) {
+            for (const o of this.objects) {
                 const isSel = o.id === this.selectedId;
                 const eyeSvg = o.visible !== false
                     ? '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>'
                     : '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
                 html += `
-                <div class="layer-item${isSel ? ' selected' : ''}" data-id="${o.id}" title="${escapeHtml(o.name || 'Layer')}">
+                <div class="layer-item${isSel ? ' selected' : ''}" data-id="${o.id}">
+                  <div class="layer-head">
                     <span class="layer-type-icon">${this.layerTypeIcon(o)}</span>
-                    <button class="layer-visibility${o.visible !== false ? ' active' : ''}" title="Toggle visibility">${eyeSvg}</button>
-                    <span class="layer-name">${escapeHtml(o.name || 'Layer')}</span>
+                    <button class="layer-visibility${o.visible !== false ? ' active' : ''}" title="${o.visible !== false ? 'Hide and leave out of the export' : 'Show and include in the export'}">${eyeSvg}</button>
+                    <span class="layer-name" title="${escapeHtml(o.name || 'Item')}">${escapeHtml(o.name || 'Item')}</span>
                     <div class="layer-actions">
-                        <button class="layer-up" title="Move up">▲</button>
-                        <button class="layer-down" title="Move down">▼</button>
+                        <button class="layer-up" title="Burn earlier">▲</button>
+                        <button class="layer-down" title="Burn later">▼</button>
                         <button class="layer-delete" title="Delete">×</button>
                     </div>
+                    <span class="item-state"></span>
+                  </div>
                 </div>`;
             }
             this.dom.layersList.innerHTML = html;
+            const open = this.dom.layersList.querySelector('.layer-item.selected');
+            if (open) open.appendChild(this.dom.panelBody);
+            this.updateReadiness();
         }
 
         onLayerClick(e) {
@@ -3403,11 +3344,11 @@
                 return;
             }
             if (e.target.closest('.layer-up')) {
-                this.moveLayerUp(id);
+                this.moveLayerDown(id); // earlier in the list = burned earlier
                 return;
             }
             if (e.target.closest('.layer-down')) {
-                this.moveLayerDown(id);
+                this.moveLayerUp(id);
                 return;
             }
             if (e.target.closest('.layer-delete')) {
@@ -3415,19 +3356,10 @@
                 return;
             }
 
-            this.selectObject(id);
+            if (id !== this.selectedId && e.target.tagName !== 'INPUT') this.selectObject(id);
         }
 
         onLayerDblClick(e) {
-            if (this.dom.layersPanel && this.dom.layersPanel.classList.contains('collapsed')) {
-                const item = e.target.closest('.layer-item');
-                if (!item) return;
-                const obj = this.objects.find(o => o.id === parseInt(item.dataset.id, 10));
-                if (!obj) return;
-                this.selectObject(obj.id);
-                this.openObjModal(obj);
-                return;
-            }
             const nameEl = e.target.closest('.layer-name');
             if (!nameEl) return;
             const item = nameEl.closest('.layer-item');
@@ -3438,12 +3370,6 @@
         startLayerRename(id) {
             const obj = this.objects.find(o => o.id === id);
             if (!obj) return;
-            // Collapsed strip has no visible name; rename through the object modal instead.
-            if (this.dom.layersPanel && this.dom.layersPanel.classList.contains('collapsed')) {
-                this.selectObject(id);
-                this.openObjModal(obj);
-                return;
-            }
             const item = this.dom.layersList.querySelector(`.layer-item[data-id="${id}"]`);
             const nameEl = item ? item.querySelector('.layer-name') : null;
             if (!nameEl) return;
@@ -3719,11 +3645,15 @@
                     y: 0,
                     width: 0,
                     height: 0
-                }, true);
+                });
             }
             this.isPolylineDrawing = false;
             this.polylinePoints = [];
             this.renderObjects();
+            if (pts.length >= 3) {
+                this.setTool('select');
+                this.focusNumbers(this.objects[this.objects.length - 1]);
+            }
         }
 
         cancelPolyline() {
@@ -3835,85 +3765,47 @@
                     y: (this.bed.y - box.h) / 2 + placed * 10,
                     width: box.w, height: box.h, natW: box.w, natH: box.h,
                     geomBox: { x: geo.x - box.x, y: geo.y - box.y, w: geo.w, h: geo.h },
-                    layers, ops: layers.map(L => defaultVectorOp(L.kind, L.color)),
-                    warnings: parsed.warnings, mode: 'cut', power: 1, speed: 1
+                    layers, ops: layers.map(L => S.blankOp(L.kind, L.color)),
+                    warnings: parsed.warnings, mode: 'cut', power: null, speed: null
                 });
                 placed++;
             }
             if (placed) {
-                this.propTab = 'laser';
-                this.updatePropertiesPanel();
+                this.focusNumbers(this.objects.slice(-placed).find(o => S.needs(o).length));
             }
         }
 
         // The panel, time estimate and export filters read obj.power/speed/mode:
         // keep them in step with the per-colour settings.
         syncVectorPower(obj) {
-            const on = (obj.ops || []).filter(o => o.op !== 'off' && o.power > 0 && o.speed > 0);
+            const on = (obj.ops || []).filter(o => o.op !== 'off' && S.isSet(o));
             obj.power = on.length ? Math.max(...on.map(o => o.power)) : 0;
             obj.speed = on.length ? Math.max(...on.map(o => o.speed)) : 0;
             obj.mode = on.length && on.every(o => o.op === 'fill') ? 'engrave' : 'cut';
         }
 
-        vectorLayersHTML(obj) {
-            const rows = obj.layers.map((L, i) => {
-                const op = obj.ops[i] || defaultVectorOp(L.kind, L.color);
-                const count = L.shapes.reduce((n, s) => n + s.rings.length, 0);
-                const choices = L.kind === 'fill' ? [['fill', 'Fill'], ['line', 'Outline'], ['off', 'Off']] : [['line', 'Line'], ['off', 'Off']];
-                const presetMode = op.op === 'fill' ? 'engrave' : 'cut';
-                const presetOpts = '<option value="">Custom</option>' + (this.presets[presetMode] || []).map((p, k) =>
-                    `<option value="${presetMode}:${k}"${op.presetName === p.name ? ' selected' : ''}>${escapeHtml(p.name)}</option>`).join('');
-                return `
-                <div class="vec-layer${op.op === 'off' ? ' off' : ''}">
-                    <div class="vec-layer-head">
-                        <span class="vec-swatch" style="background:${L.color}"></span>
-                        <strong>${escapeHtml(colorName(L.color))} ${L.kind === 'fill' ? 'filled shapes' : 'lines'}</strong>
-                        <span class="vec-count" title="Shapes">${count}</span>
-                    </div>
-                    <div class="prop-mode-toggle">${choices.map(([v, t]) =>
-                        `<button class="prop-mode-btn${op.op === v ? ' active' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
-                    ${op.op === 'off' ? '' : `
-                    <div class="prop-row"><label>Preset</label><select data-vl="${i}" data-vk="preset">${presetOpts}</select></div>
-                    <div class="vec-grid">
-                        <div class="prop-row"><label>Power (%)</label><input type="number" min="0" max="100" step="0.1" data-vl="${i}" data-vk="power" value="${fmt(op.power)}"></div>
-                        <div class="prop-row"><label>Speed (mm/min)</label><input type="number" min="1" step="1" data-vl="${i}" data-vk="speed" value="${fmt(op.speed)}"></div>
-                        <div class="prop-row"><label>Passes</label><input type="number" min="1" step="1" data-vl="${i}" data-vk="passes" value="${op.passes || 1}"></div>
-                        ${op.op === 'fill' ? `<div class="prop-row"><label>Line interval (mm)</label><input type="number" min="0.02" max="2" step="0.01" data-vl="${i}" data-vk="interval" value="${fmt(op.interval || 0.1)}"></div>` : ''}
-                    </div>`}
-                </div>`;
-            }).join('');
-            return `
-                <div class="prop-section">
-                    <p class="panel-hint">SVG colours don't store laser settings. Test on your own wood, then set each colour here. Runs fills first, then lines, with red lines last and inner shapes before outer ones.</p>
-                    ${rows}
-                </div>`;
-        }
 
         onVectorLayerInput(obj, el) {
             const i = Number(el.dataset.vl), key = el.dataset.vk;
             if (!obj.ops[i]) return;
+            const patch = p => obj.ops.map((op, k) => k === i ? { ...op, ...p } : op);
             if (key === 'preset') {
-                if (!el.value) { this.setVectorOps(obj, i, { presetName: '' }, true); return; }
                 const [mode, idx] = el.value.split(':');
                 const p = (this.presets[mode] || [])[Number(idx)];
-                if (p) this.setVectorOps(obj, i, { presetName: p.name, power: p.power, speed: p.speed, passes: p.passes || 1 });
+                this.setVectorOps(obj, patch(p ? { presetName: p.name, power: p.power, speed: p.speed, passes: p.passes || 1 } : { presetName: '' }));
                 return;
             }
-            const val = parseFloat(el.value);
-            if (!isFinite(val)) return;
-            const clamp = { power: [0, 100], speed: [1, 100000], passes: [1, 100], interval: [0.02, 2] }[key];
-            if (!clamp) return;
-            let v = Math.max(clamp[0], Math.min(clamp[1], val));
-            if (key === 'passes') v = Math.floor(v);
-            this.setVectorOps(obj, i, { [key]: v, presetName: '' }, true);
+            const v = this.readNumber(key, el.value);
+            if (v === undefined || v === obj.ops[i][key]) return;
+            this.setVectorOps(obj, patch({ [key]: v, ...(key === 'interval' ? {} : { presetName: '' }) }), true);
+            const preset = this.dom.panelBody.querySelector(`select[data-vl="${i}"]`);
+            if (preset && key !== 'interval') preset.value = '';
         }
 
-        setVectorOps(obj, i, patch, keepPanel) {
-            const oldVal = obj.ops;
-            const ops = obj.ops.map(o => ({ ...o }));
-            Object.assign(ops[i], patch);
+        // The laser settings of every colour in one SVG, with undo.
+        setVectorOps(obj, ops, keepPanel) {
+            this.pushUndo({ type: 'property', objId: obj.id, prop: 'ops', oldVal: obj.ops, newVal: ops });
             obj.ops = ops;
-            this.pushUndo({ type: 'property', objId: obj.id, prop: 'ops', oldVal, newVal: ops });
             this.syncVectorPower(obj);
             if (!keepPanel) this.updatePropertiesPanel();
             this.renderObjects();
@@ -4147,7 +4039,10 @@
         // Footprints of everything on the board, in board coordinates. Imported SVGs
         // use their drawn shapes, not the file's page, so margins don't block holes.
         boardItems() {
-            return this.objects.filter(o => o.visible !== false).map(o => {
+            return this.objects.filter(o => o.visible !== false).map(o => this.footprint(o)).filter(b => b.w > 0 || b.h > 0);
+        }
+
+        footprint(o) {
                 if (o.type === 'vector' && o.geomBox) {
                     const sx = o.width / o.natW, sy = o.height / o.natH, g = o.geomBox;
                     const pts = [[g.x, g.y], [g.x + g.w, g.y], [g.x + g.w, g.y + g.h], [g.x, g.y + g.h]]
@@ -4157,7 +4052,6 @@
                 }
                 const b = this.rotatedBBox(o);
                 return { x: b.x, y: b.y, w: b.w, h: b.h };
-            }).filter(b => b.w > 0 || b.h > 0);
         }
 
         computeBoardPlan() {
@@ -4250,13 +4144,16 @@
             const j = this.boardJob;
             const plates = !!this.board && j.plates;
             document.getElementById('board-modal-title').textContent = plates ? 'Build plates' : this.board ? 'Large board' : 'Tile a job';
-            const num = (key, label, attrs) => `<div class="prop-row"><label>${label}</label><input type="number" data-bj="${key}" value="${fmt(j[key])}" ${attrs || 'min="0" step="0.1"'}></div>`;
+            const num = (key, label, attrs) => `<div class="prop-row"><label>${label}</label><input type="number" data-bj="${key}" value="${j[key] == null ? '' : fmt(j[key])}"${j[key] == null ? ' class="needs" placeholder="Set this"' : ''} ${attrs || 'min="0" step="0.1"'}></div>`;
             const modes = `
                     <div class="prop-mode-toggle board-mode">
                         <button class="prop-mode-btn${plates ? ' active' : ''}" data-board-act="plates">Build plates</button>
                         <button class="prop-mode-btn${this.board && !plates ? ' active' : ''}" data-board-act="custom">Board of my own size</button>
                     </div>`;
-            let html = plates ? `
+            const { needs } = this.readiness();
+            const blocked = needs.length ? ' disabled' : '';
+            let html = needs.length ? `<p class="needs-note">${escapeHtml(this.needsText(needs))} <button class="link-btn" data-board-act="numbers">Set numbers</button></p>` : '';
+            html += plates ? `
                 <section class="board-section">${modes}
                     <p class="panel-hint">The design is tiled with your ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm build plate. Between positions you move the laser (or the wood) by one plate, then line it up with the alignment files. Plates overlap by ${fmt(2 * j.marginX)} mm side to side and 3 mm front to back, the room the laser needs at its edges.</p>
                     <button class="prop-mode-btn" data-board-act="toggle">Remove tiling (back to one build plate)</button>
@@ -4318,8 +4215,8 @@
                             <div class="board-position-head"><strong>${t.n} · ${escapeHtml(t.name)}</strong>
                                 <button class="prop-mode-btn" data-board-act="show" data-n="${t.n}">Show work area</button></div>
                             <p>${where}</p>
-                            <button class="prop-mode-btn" data-board-act="ends" data-n="${t.n}">Download 4 ends alignment</button>
-                            ${t.n > 1 ? `<button class="prop-mode-btn" data-board-act="check" data-n="${t.n}">${plates ? 'Download seam alignment (where the last cuts ended)' : 'Download alignment check (4 points)'}</button>` : ''}
+                            <button class="prop-mode-btn" data-board-act="ends" data-n="${t.n}"${blocked}>Download 4 ends alignment</button>
+                            ${t.n > 1 ? `<button class="prop-mode-btn" data-board-act="check" data-n="${t.n}"${blocked}>${plates ? 'Download seam alignment (where the last cuts ended)' : 'Download alignment check (4 points)'}</button>` : ''}
                             ${t.alignHoles.length ? `
                             <p>Before cutting, line up on holes <b>${t.alignHoles.map(h => h.label).join(' and ')}</b> (cut by position ${t.n - 1}). In laser coordinates they should be at ${exp.map((e, k) => `${t.alignHoles[k].label} X${fmt(e[0])} Y${fmt(e[1])}`).join(', ')}.</p>
                             <details class="board-measure"${m.ax != null ? ' open' : ''}>
@@ -4331,7 +4228,7 @@
                                 <p class="panel-hint" data-meas-status="${t.n}">${escapeHtml(this.correctionText(t))}</p>
                             </details>` : (t.n === 1 ? '<p>First position: nothing to line up yet.</p>' : plates ? '' : '<p class="board-warning">No alignment holes for this position.</p>')}
                             ${t.cutHoles.length ? `<p>Also cuts holes <b>${t.cutHoles.map(h => h.label).join(' and ')}</b> for position ${t.n + 1}. Don't move the wood or the laser until they are cut.</p>` : ''}
-                            <button class="prop-mode-btn active" data-board-act="tile" data-n="${t.n}">Download position ${t.n} G-code</button>
+                            <button class="prop-mode-btn active" data-board-act="tile" data-n="${t.n}"${blocked}>Download position ${t.n} G-code</button>
                         </li>`;
                 }
                 html += `
@@ -4378,8 +4275,11 @@
             }
             const key = el.dataset.bj;
             if (!key) return;
-            const v = parseFloat(el.value);
-            if (!Number.isFinite(v) || v < 0) { el.value = fmt(this.boardJob[key]); return; }
+            let v = parseFloat(el.value);
+            if (key === 'holePower' || key === 'holeSpeed') {
+                v = v > 0 ? Math.min(v, key === 'holePower' ? 100 : 100000) : null;
+                this.boardJob.holesSet = true;
+            } else if (!Number.isFinite(v) || v < 0) { el.value = fmt(this.boardJob[key]); return; }
             this.boardJob[key] = key === 'holePasses' ? Math.max(1, Math.round(v)) : v;
             saveBoardJob(this.boardJob);
             if ((key === 'w' || key === 'h') && this.board) {
@@ -4398,7 +4298,10 @@
             if (!btn) return;
             const plates = () => !!this.board && this.boardJob.plates;
             const act = btn.dataset.boardAct, n = Number(btn.dataset.n);
-            if (act === 'plates') {
+            if (act === 'numbers') {
+                this.closeBoardDialog();
+                this.focusNumbers(this.readiness().needs[0]);
+            } else if (act === 'plates') {
                 if (!plates()) {
                     if (this.board && !this.dropMeasured()) return;
                     if (this.objects.length) this.tileWithPlates();
@@ -4473,8 +4376,9 @@
 
         // Every object's moves, split between the positions of the plan.
         async boardSplit(plan) {
-            const valid = this.objects.filter(o => o.visible !== false && o.power > 0 && o.speed > 0);
-            if (!valid.length) throw new Error('Nothing to export: give your shapes laser power and speed first.');
+            const { needs, ready: valid } = this.readiness();
+            if (needs.length) throw new Error(`Set the power and speed for “${needs[0].name}” first.`);
+            if (!valid.length) throw new Error('Nothing to export: add something to burn first.');
             const runs = [];
             this.noArcs = true;
             try {
@@ -4542,6 +4446,9 @@
         }
 
         async boardTileGcode(plan, tile) {
+            if (tile.cutHoles.length && !S.isSet({ power: this.boardJob.holePower, speed: this.boardJob.holeSpeed })) {
+                throw new Error('This position also cuts alignment holes: set the hole power and hole speed above first.');
+            }
             const split = await this.boardSplit(plan);
             const mine = split[tile.n - 1];
             const points = V.alignPoints(split, plan, tile.n - 1, { marginX: this.boardJob.marginX });

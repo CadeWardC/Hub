@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const context = { window: {}, console, document: { addEventListener() {}, getElementById() { return null; } } };
 vm.createContext(context);
+vm.runInContext(fs.readFileSync(__dirname + '/settings.js', 'utf8'), context);
 vm.runInContext(fs.readFileSync(__dirname + '/script.js', 'utf8').replace(
     "document.addEventListener('DOMContentLoaded', init);", 'window.CADApp = CADApp;'), context);
 const app = Object.create(context.window.CADApp.prototype);
@@ -44,17 +45,17 @@ test('summary handles total, hidden items, missing settings and empty layouts', 
     app.objects = [rect, { ...rect, visible: false }, { ...rect, speed: 0 }];
     await app.updateTimeEstimate();
     assert.equal(app.dom.timeEstimate.textContent, 'Partial estimate: ~1m 0s');
-    assert.match(app.dom.timeEstimateMissing.textContent, /1 item excluded/);
+    assert.match(app.dom.timeEstimateMissing.textContent, /Without the 1 item that needs numbers/);
     app.objects = [rect, rect];
     await app.updateTimeEstimate();
     assert.equal(app.dom.timeEstimate.textContent, 'Estimated time: ~2m 0s');
     assert.equal(app.dom.timeEstimateMissing.textContent, '');
     app.objects = [{ ...rect, power: 0 }];
     await app.updateTimeEstimate();
-    assert.match(app.dom.timeEstimate.textContent, /Choose a preset/);
+    assert.match(app.dom.timeEstimate.textContent, /Time shows once numbers are set/);
     app.objects = [];
     await app.updateTimeEstimate();
-    assert.equal(app.dom.timeEstimate.textContent, 'Add items to estimate time');
+    assert.equal(app.dom.timeEstimate.textContent, '');
 });
 
 test('outdated image estimates cannot replace newer totals and pauses are excluded', async () => {

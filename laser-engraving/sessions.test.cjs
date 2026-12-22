@@ -28,6 +28,7 @@ const context = {
     }
 };
 vm.createContext(context);
+vm.runInContext(fs.readFileSync(__dirname + '/settings.js', 'utf8'), context);
 vm.runInContext(source.replace("document.addEventListener('DOMContentLoaded', init);",
     'window.testing = { CADApp, imageSessionRange };'), context);
 const { CADApp, imageSessionRange } = context.window.testing;
