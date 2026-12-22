@@ -245,6 +245,7 @@ test('the four ends of a position are its outermost points', () => {
     assert.deepEqual(box.map(p => [p.x, p.y]), [[10, 60], [10, 10], [110, 10], [110, 60]]);
     assert.match(box[0].label, /front left/);
     assert.equal(ends([[50, 0], [100, 50], [50, 100], [0, 50], [50, 0]]).length, 4);
-    assert.equal(ends([[0, 0], [100, 0]]).length, 2);
+    assert.equal(ends([[0, 0], [100, 0]]).length, 4);
+    assert.equal(ends([[0, 0], [100, 0], [100, 80]]).length, 4);
     assert.deepEqual(V.endPoints([]), []);
 });

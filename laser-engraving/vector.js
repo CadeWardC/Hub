@@ -1004,8 +1004,8 @@
         return pts.map((p, k) => ({ x: p.x, y: p.y, kind: p.kind, label: `${k + 1}: ${p.what}` }));
     }
 
-    // The outermost points of what one position burns (`mine`, its runs): up to
-    // four, spread as far apart as possible, so a rectangle gives its corners.
+    // The outermost points of what one position burns (`mine`, its runs): four
+    // (fewer only for tiny work), spread as far apart as possible, so a rectangle gives its corners.
     // Ordered around the work from the front-left one.
     function endPoints(mine) {
         const pts = [];
@@ -1022,14 +1022,26 @@
         const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
         let out = [cand[0]], far = 0;
         for (const a of cand) for (const b of cand) if (dist(a, b) > far) { far = dist(a, b); out = [a, b]; }
-        while (out.length < 4) {
-            let next = null, gap = 1;
-            for (const p of cand) {
-                const d = Math.min(...out.map(q => dist(p, q)));
-                if (d > gap + 1e-6) { gap = d; next = p; }
+        const spread = from => {
+            while (out.length < 4) {
+                let next = null, gap = 1;
+                for (const p of from) {
+                    const d = Math.min(...out.map(q => dist(p, q)));
+                    if (d > gap + 1e-6) { gap = d; next = p; }
+                }
+                if (!next) break;
+                out.push(next);
             }
-            if (!next) break;
-            out.push(next);
+        };
+        spread(cand);
+        // An L or a single line has fewer than four ends: fill up with the
+        // points along the burned lines that are farthest from the others.
+        if (out.length < 4) {
+            const along = [];
+            for (const r of mine) for (const s of powered(r)) {
+                for (let k = 0; k <= 12; k++) along.push([s.x0 + (s.x1 - s.x0) * k / 12, s.y0 + (s.y1 - s.y0) * k / 12]);
+            }
+            spread(along);
         }
         const cx = out.reduce((t, p) => t + p[0], 0) / out.length, cy = out.reduce((t, p) => t + p[1], 0) / out.length;
         // Angle from the front-left diagonal (Y is down), going round the work.

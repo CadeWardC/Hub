@@ -4298,7 +4298,8 @@
                     </div>
                     <label class="board-check"><input type="checkbox" data-bj-bool="pause"${j.pause ? ' checked' : ''}> Wait for the laser's button at each alignment point and after the cut outline (M0 pause)</label>
                     <p class="panel-hint">Set the hole power, speed and passes to cut through your wood (use your cut test). The check beam marks faint crosses at very low power so you can see where the laser thinks the alignment points are. Every position file first traces the bounding box of its work at 2% power, then the shape it will cut with the check beam${j.pause ? ', then waits for the button before cutting' : ''}. Wear laser goggles and never look at the beam without them.</p>
-                </section>
+                </section>`;
+                html += `
                 <section class="board-section">
                     <h3>${plates ? 'Plates' : 'Positions'}${p && p.tiles.length ? ` (${p.tiles.length})` : ''}</h3>
                     ${(p ? p.warnings : []).map(w => `<p class="board-warning">${escapeHtml(w)}</p>`).join('')}
@@ -4610,7 +4611,8 @@
                 'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8', '; Design',
                 ...this.boardPointMoves(points, w),
                 'M5', 'M9', 'G0 X0 Y0'];
-            const warning = w.outside() ? 'The alignment check goes outside the laser work area: move the laser closer to the planned spot.' : '';
+            const warning = w.outside() ? 'The alignment check goes outside the laser work area: move the laser closer to the planned spot.'
+                : points.length < 2 ? `Only one earlier cut ends at position ${tile.n}, so this check can't show if the laser is turned. Keep it square to the last position, for example against a straight edge.` : '';
             return { text: out.join('\n'), warning };
         }
 
