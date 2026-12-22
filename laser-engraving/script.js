@@ -266,7 +266,8 @@
 
     // Large-board job settings (board size, alignment holes), kept per browser.
     const BOARD_DEFAULTS = {
-        active: false, w: 1219.2, h: 609.6, holeD: 3, gap: 6, edge: 5, marginX: 5,
+        // plates: tile with build plates side by side instead of a board of size w x h.
+        active: false, plates: false, w: 1219.2, h: 609.6, holeD: 3, gap: 6, edge: 5, marginX: 5,
         holePower: 100, holeSpeed: 300, holePasses: 3, checkPower: 1, checkSpeed: 600,
         // Stop at each alignment point and after the cut outline until the laser's button is pressed (M0).
         pause: true
@@ -277,7 +278,7 @@
             if (raw && typeof raw === 'object') {
                 const out = { ...BOARD_DEFAULTS };
                 for (const k of Object.keys(BOARD_DEFAULTS)) {
-                    if (k === 'active' || k === 'pause') out[k] = typeof raw[k] === 'boolean' ? raw[k] : BOARD_DEFAULTS[k];
+                    if (k === 'active' || k === 'plates' || k === 'pause') out[k] = typeof raw[k] === 'boolean' ? raw[k] : BOARD_DEFAULTS[k];
                     else if (Number.isFinite(raw[k]) && raw[k] >= 0) out[k] = raw[k];
                 }
                 return out;
@@ -334,6 +335,8 @@
             // wood the design is laid out on. The canvas (bed) shows the board when set.
             this.laser = { x: bedSize.x, y: bedSize.y };
             this.boardJob = loadBoardJob();
+            // Plates are sized to a design, and a fresh page has none yet.
+            if (this.boardJob.plates) this.boardJob.active = false;
             this.board = this.boardJob.active ? { x: this.boardJob.w, y: this.boardJob.h } : null;
             this.bed = this.board ? { ...this.board } : { ...this.laser };
             this.boardMeasured = {};
@@ -531,7 +534,11 @@
             });
 
             // Large board / positions dialog
-            this.on(document.getElementById('tool-board'), 'click', () => this.openBoardDialog());
+            this.on(document.getElementById('tool-board'), 'click', () => this.onTileButton());
+            const tileInput = document.getElementById('tile-input');
+            this.on(tileInput, 'change', () => this.onTileFile(tileInput));
+            // Closed without a file: the dialog still offers a board of your own size.
+            this.on(tileInput, 'cancel', () => this.openBoardDialog());
             // Sits over the canvas: keep its presses from drawing or panning.
             const removeBoard = document.getElementById('remove-board');
             for (const type of ['mousedown', 'pointerdown', 'touchstart', 'dblclick']) this.on(removeBoard, type, e => e.stopPropagation());
@@ -2316,7 +2323,7 @@
                 version: PROJECT_VERSION,
                 savedAt: new Date().toISOString(),
                 bed: { x: this.laser.x, y: this.laser.y },
-                board: this.board ? { x: this.board.x, y: this.board.y } : null,
+                board: this.board ? { x: this.board.x, y: this.board.y, ...(this.boardJob.plates ? { plates: true } : {}) } : null,
                 mode: this.mode,
                 view: { scale: this.scale, offset: { x: this.offset.x, y: this.offset.y } },
                 nextId: this.nextId,
@@ -2459,7 +2466,8 @@
             const hasBoard = board && isFinite(board.x) && isFinite(board.y) && board.x > 0 && board.y > 0;
             this.board = hasBoard ? { x: board.x, y: board.y } : null;
             this.boardJob.active = !!hasBoard;
-            if (hasBoard) { this.boardJob.w = board.x; this.boardJob.h = board.y; }
+            this.boardJob.plates = !!(hasBoard && board.plates);
+            if (hasBoard && !board.plates) { this.boardJob.w = board.x; this.boardJob.h = board.y; }
             saveBoardJob(this.boardJob);
             this.boardMeasured = {};
             if (bed && isFinite(bed.x) && isFinite(bed.y) && bed.x > 0 && bed.y > 0) {
@@ -3333,9 +3341,11 @@
         }
 
         updateStatus() {
-            document.getElementById('remove-board').classList.toggle('hidden', !this.board);
+            const removeBtn = document.getElementById('remove-board');
+            removeBtn.classList.toggle('hidden', !this.board);
+            removeBtn.textContent = this.boardJob.plates ? '✕ Remove tiling' : '✕ Remove board';
             this.dom.statusBed.textContent = this.board
-                ? `Board ${fmt(this.board.x)} × ${fmt(this.board.y)} mm · laser ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm`
+                ? `${this.boardJob.plates ? 'Build plates' : 'Board'} ${fmt(this.board.x)} × ${fmt(this.board.y)} mm · laser ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm`
                 : `${fmt(this.bed.x)} × ${fmt(this.bed.y)} mm`;
             this.dom.statusZoom.textContent = `${Math.round(this.scale * 100)}%`;
         }
@@ -4050,11 +4060,71 @@
 
         // ---------- LARGE BOARD (POSITIONS + ALIGNMENT HOLES) ----------
 
-        setBoardMode(on) {
+        // Grid button: with a tiling or board on, show its positions. Otherwise tile
+        // the SVG on the canvas, or ask for one when the canvas is empty.
+        onTileButton() {
+            if (this.board) this.openBoardDialog();
+            else if (this.objects.some(o => o.type === 'vector' && o.visible !== false)) this.tileWithPlates();
+            else if (!this.objects.length) document.getElementById('tile-input').click();
+            else this.openBoardDialog();
+        }
+
+        async onTileFile(input) {
+            const files = Array.from(input.files || []);
+            input.value = '';
+            const before = this.objects.length;
+            await this.importSvgFiles(files);
+            if (this.objects.length > before) this.tileWithPlates();
+        }
+
+        // Cover the design with as few build plates as possible, centred on them.
+        tileWithPlates() {
+            const j = this.boardJob, items = this.boardItems();
+            const laser = { w: this.laser.x, h: this.laser.y };
+            const uw = laser.w - 2 * j.marginX, uh = laser.h - 3;
+            if (items.length && uw > 0 && uh > 0) {
+                const D = V.unionBox(items);
+                const cols = Math.max(1, Math.ceil(D.w / uw - 1e-6)), rows = Math.max(1, Math.ceil(D.h / uh - 1e-6));
+                const size = V.plateBoard(cols, rows, laser, j.marginX, 1.5);
+                const dx = (size.w - D.w) / 2 - D.x, dy = (size.h - D.h) / 2 - D.y;
+                if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) {
+                    for (const o of this.objects) {
+                        const m = { type: 'move', objId: o.id, oldX: o.x, oldY: o.y, newX: o.x + dx, newY: o.y + dy };
+                        o.x = m.newX; o.y = m.newY;
+                        this.pushUndo(m);
+                    }
+                }
+            }
+            this.setBoardMode(true, true);
+            this.updatePropertiesPanel();
+            this.openBoardDialog();
+        }
+
+        // Canvas for the plates the design touches now; it follows moves and resizes.
+        plateCanvas() {
+            const laser = { w: this.laser.x, h: this.laser.y }, items = this.boardItems(), m = this.boardJob.marginX;
+            const g = items.length ? V.plateGrid(V.unionBox(items), laser, m, 1.5) : null;
+            if (!g) return { x: laser.w, y: laser.h };
+            const s = V.plateBoard(Math.max(1, g.c1 + 1), Math.max(1, g.r1 + 1), laser, m, 1.5);
+            return { x: s.w, y: s.h };
+        }
+
+        // Returns true when the canvas changed size.
+        syncPlateCanvas() {
+            if (!this.board || !this.boardJob.plates) return false;
+            const size = this.plateCanvas();
+            if (Math.abs(size.x - this.board.x) < 1e-6 && Math.abs(size.y - this.board.y) < 1e-6) return false;
+            this.board = size;
+            this.applyCanvasSize();
+            return true;
+        }
+
+        setBoardMode(on, plates) {
             const j = this.boardJob;
             j.active = !!on;
+            j.plates = !!(on && plates);
             saveBoardJob(j);
-            this.board = on ? { x: j.w, y: j.h } : null;
+            this.board = !on ? null : j.plates ? this.plateCanvas() : { x: j.w, y: j.h };
             this.boardMeasured = {};
             this.boardPlan = null;
             this.applyCanvasSize();
@@ -4063,9 +4133,13 @@
 
         // Back to the plain build plate. The board's size and settings are kept
         // for next time; only typed-in hole measurements are lost, so ask first.
-        removeBoard() {
+        dropMeasured() {
             const measured = Object.values(this.boardMeasured).some(m => Object.values(m).some(v => v != null));
-            if (measured && !confirm('Remove the board? The hole positions you measured will be cleared.')) return;
+            return !measured || confirm('Remove the board? The hole positions you measured will be cleared.');
+        }
+
+        removeBoard() {
+            if (!this.dropMeasured()) return;
             this.setBoardMode(false);
             this.renderBoardLayer();
         }
@@ -4089,7 +4163,7 @@
         computeBoardPlan() {
             if (!this.board) return null;
             const j = this.boardJob;
-            return V.planBoard({
+            return (j.plates ? V.planPlates : V.planBoard)({
                 board: { w: this.board.x, h: this.board.y }, laser: { w: this.laser.x, h: this.laser.y },
                 items: this.boardItems(), marginX: j.marginX, marginY: 1.5, holeD: j.holeD, gap: j.gap, edge: j.edge
             });
@@ -4103,6 +4177,9 @@
                 return;
             }
             this.boardPlanTimer = setTimeout(() => {
+                // Don't resize the canvas under a drag.
+                if (this.isDragging) { this.scheduleBoardPlan(); return; }
+                this.syncPlateCanvas();
                 const before = JSON.stringify(this.boardPlan && this.boardPlan.tiles.map(t => [t.rect, t.win]));
                 this.boardPlan = this.computeBoardPlan();
                 this.renderBoardLayer();
@@ -4171,9 +4248,20 @@
 
         renderBoardDialog() {
             const j = this.boardJob;
+            const plates = !!this.board && j.plates;
+            document.getElementById('board-modal-title').textContent = plates ? 'Build plates' : this.board ? 'Large board' : 'Tile a job';
             const num = (key, label, attrs) => `<div class="prop-row"><label>${label}</label><input type="number" data-bj="${key}" value="${fmt(j[key])}" ${attrs || 'min="0" step="0.1"'}></div>`;
-            let html = `
-                <section class="board-section">
+            const modes = `
+                    <div class="prop-mode-toggle board-mode">
+                        <button class="prop-mode-btn${plates ? ' active' : ''}" data-board-act="plates">Build plates</button>
+                        <button class="prop-mode-btn${this.board && !plates ? ' active' : ''}" data-board-act="custom">Board of my own size</button>
+                    </div>`;
+            let html = plates ? `
+                <section class="board-section">${modes}
+                    <p class="panel-hint">The design is tiled with your ${fmt(this.laser.x)} × ${fmt(this.laser.y)} mm build plate. Between positions you move the laser (or the wood) by one plate, then line it up with the alignment files. Plates overlap by ${fmt(2 * j.marginX)} mm side to side and 3 mm front to back, the room the laser needs at its edges.</p>
+                    <button class="prop-mode-btn" data-board-act="toggle">Remove tiling (back to one build plate)</button>
+                </section>` : `
+                <section class="board-section">${modes}
                     <p class="panel-hint">Lay parts out on a piece of wood bigger than your laser. The job is split into laser-sized positions. Between positions you move the laser (or the wood), then line it up on alignment holes cut in spare wood outside your parts.</p>
                     <div class="board-grid">
                         ${num('w', 'Board width (mm)', 'min="1" step="0.1"')}
@@ -4185,7 +4273,17 @@
             if (this.board) {
                 const p = this.boardPlan || this.computeBoardPlan();
                 const laser = { w: this.laser.x, h: this.laser.y };
-                html += `
+                html += plates ? `
+                <section class="board-section">
+                    <h3>Alignment</h3>
+                    <div class="board-grid">
+                        ${num('checkPower', 'Check beam power (%)', 'min="0" max="10" step="0.1"')}
+                        ${num('checkSpeed', 'Check speed (mm/min)', 'min="1" step="10"')}
+                        ${num('marginX', 'Run-up room (mm)', 'min="2" max="40" step="0.5"')}
+                    </div>
+                    <label class="board-check"><input type="checkbox" data-bj-bool="pause"${j.pause ? ' checked' : ''}> Wait for the laser's button at each seam point and before cutting (M0 pause)</label>
+                    <p class="panel-hint">The 4 ends file always waits at each point. The check beam marks faint crosses at very low power. Wear laser goggles and never look at the beam without them.</p>
+                </section>` : `
                 <section class="board-section">
                     <h3>Alignment holes</h3>
                     <div class="board-grid">
@@ -4202,19 +4300,25 @@
                     <p class="panel-hint">Set the hole power, speed and passes to cut through your wood (use your cut test). The check beam marks faint crosses at very low power so you can see where the laser thinks the alignment points are. Every position file first traces the bounding box of its work at 2% power, then the shape it will cut with the check beam${j.pause ? ', then waits for the button before cutting' : ''}. Wear laser goggles and never look at the beam without them.</p>
                 </section>
                 <section class="board-section">
-                    <h3>Positions${p && p.tiles.length ? ` (${p.tiles.length})` : ''}</h3>
+                    <h3>${plates ? 'Plates' : 'Positions'}${p && p.tiles.length ? ` (${p.tiles.length})` : ''}</h3>
                     ${(p ? p.warnings : []).map(w => `<p class="board-warning">${escapeHtml(w)}</p>`).join('')}
                     <ol class="board-positions">`;
                 for (const t of (p ? p.tiles : [])) {
                     const fromLeft = t.win.x, fromBottom = this.board.y - (t.win.y + t.win.h);
                     const m = this.boardMeasured[t.n] || {};
+                    const first = p.tiles[0].win, right = t.win.x - first.x, front = t.win.y - first.y;
+                    const where = !plates
+                        ? `Put the laser so the front-left corner of its work area is <b>${fmt(fromLeft)} mm</b> from the board's left edge and <b>${fmt(fromBottom)} mm</b> from its bottom edge (as drawn).${fromLeft < 0 || fromBottom < 0 ? ' The work area hangs over the board edge here: keep the laser level (put spacers as thick as the board under any feet that are off the wood).' : ''}`
+                        : t.n === 1 ? 'Start at the back-left of the wood. The other plates are measured from where this one sits.'
+                            : `Move the laser so it sits ${[right ? `<b>${fmt(right)} mm</b> to the right` : '', front ? `<b>${fmt(front)} mm</b> to the front` : ''].filter(Boolean).join(' and ')} of where plate 1 was.`;
                     const exp = t.alignHoles.map(h => V.toMachine(t, laser, h.x, h.y));
                     html += `
                         <li class="board-position${this.boardFocus === t.n ? ' focus' : ''}" data-board-focus="${t.n}">
                             <div class="board-position-head"><strong>${t.n} · ${escapeHtml(t.name)}</strong>
                                 <button class="prop-mode-btn" data-board-act="show" data-n="${t.n}">Show work area</button></div>
-                            <p>Put the laser so the front-left corner of its work area is <b>${fmt(fromLeft)} mm</b> from the board's left edge and <b>${fmt(fromBottom)} mm</b> from its bottom edge (as drawn).${fromLeft < 0 || fromBottom < 0 ? ' The work area hangs over the board edge here: keep the laser level (put spacers as thick as the board under any feet that are off the wood).' : ''}</p>
-                            ${t.n > 1 ? `<button class="prop-mode-btn" data-board-act="check" data-n="${t.n}">Download alignment check (4 points)</button>` : ''}
+                            <p>${where}</p>
+                            <button class="prop-mode-btn" data-board-act="ends" data-n="${t.n}">Download 4 ends alignment</button>
+                            ${t.n > 1 ? `<button class="prop-mode-btn" data-board-act="check" data-n="${t.n}">${plates ? 'Download seam alignment (where the last cuts ended)' : 'Download alignment check (4 points)'}</button>` : ''}
                             ${t.alignHoles.length ? `
                             <p>Before cutting, line up on holes <b>${t.alignHoles.map(h => h.label).join(' and ')}</b> (cut by position ${t.n - 1}). In laser coordinates they should be at ${exp.map((e, k) => `${t.alignHoles[k].label} X${fmt(e[0])} Y${fmt(e[1])}`).join(', ')}.</p>
                             <details class="board-measure"${m.ax != null ? ' open' : ''}>
@@ -4224,7 +4328,7 @@
                                     ${['ax', 'ay', 'bx', 'by'].map((k, ki) => `<div class="prop-row"><label>${t.alignHoles[ki < 2 ? 0 : 1].label} ${k[1].toUpperCase()}</label><input type="number" step="0.01" data-meas="${t.n}:${k}" value="${m[k] != null ? fmt(m[k]) : ''}"></div>`).join('')}
                                 </div>
                                 <p class="panel-hint" data-meas-status="${t.n}">${escapeHtml(this.correctionText(t))}</p>
-                            </details>` : (t.n === 1 ? '<p>First position: nothing to line up yet.</p>' : '<p class="board-warning">No alignment holes for this position.</p>')}
+                            </details>` : (t.n === 1 ? '<p>First position: nothing to line up yet.</p>' : plates ? '' : '<p class="board-warning">No alignment holes for this position.</p>')}
                             ${t.cutHoles.length ? `<p>Also cuts holes <b>${t.cutHoles.map(h => h.label).join(' and ')}</b> for position ${t.n + 1}. Don't move the wood or the laser until they are cut.</p>` : ''}
                             <button class="prop-mode-btn active" data-board-act="tile" data-n="${t.n}">Download position ${t.n} G-code</button>
                         </li>`;
@@ -4235,12 +4339,18 @@
                 </section>
                 <section class="board-section">
                     <h3>How to run it</h3>
-                    <ol class="board-steps">
+                    <ol class="board-steps">${plates ? `
+                        <li>Clamp the wood flat so it can't move during a position.</li>
+                        <li>Plate 1: place the laser and focus. Run its 4 ends alignment: the laser goes to the four outermost points of that plate's work, marks a faint cross and waits at each. Check the spot, then press the laser's button to go to the next. If one is off the wood, move the laser and run it again.</li>
+                        <li>Run plate 1's G-code.</li>
+                        <li>Move the laser to the next plate. Run its seam alignment and nudge the laser until the crosses sit where the last cuts ended, then run its 4 ends alignment to check the rest of the plate.</li>
+                        <li>Run the plate's G-code. It visits the seam points again, then traces the bounding box and the cuts faintly before burning. Repeat for every plate in order, with the same settings and focus height.</li>` : `
                         <li>Clamp the wood flat so it can't move during the job. If you move the wood instead of the laser, the wood moves; the laser must not.</li>
                         <li>Position 1: place the laser as shown, focus, run its file. It burns its part and cuts the holes for position 2.</li>
                         <li>Move the laser to the next position. Run that position's alignment check: it goes to 4 points, two where the last position's cuts ended and two more (the holes, or a bit further back along those cuts), and marks a faint cross at each.${j.pause ? " It waits at each point until you press the laser's button." : ''} Nudge the laser until every cross sits on its point (or enter the measured hole positions, which corrects the file instead).</li>
                         <li>Run the position's G-code. It visits the same points, then traces the bounding box at 2% power and the shape it will cut with the faint check beam${j.pause ? ' and waits for the button again: press it to engrave and cut, or stop the job if the preview is in the wrong place' : ''}. Repeat for every position in order.</li>
                         <li>Seams are where positions meet. Keep the same settings and focus height for every position.</li>
+                        <li>The 4 ends alignment works at every position: it goes to the four outermost points of that position's work and waits at each until you press the laser's button.</li>`}
                     </ol>
                 </section>`;
             }
@@ -4276,6 +4386,7 @@
                 this.applyCanvasSize();
                 this.markDirty();
             }
+            this.syncPlateCanvas();
             this.boardPlan = this.computeBoardPlan();
             this.renderBoardLayer();
             this.renderBoardDialog();
@@ -4284,8 +4395,19 @@
         onBoardClick(e) {
             const btn = e.target.closest('[data-board-act]');
             if (!btn) return;
+            const plates = () => !!this.board && this.boardJob.plates;
             const act = btn.dataset.boardAct, n = Number(btn.dataset.n);
-            if (act === 'toggle') {
+            if (act === 'plates') {
+                if (!plates()) {
+                    if (this.board && !this.dropMeasured()) return;
+                    if (this.objects.length) this.tileWithPlates();
+                    else { this.closeBoardDialog(); document.getElementById('tile-input').click(); }
+                }
+            } else if (act === 'custom') {
+                if (this.board && !plates()) return;
+                this.setBoardMode(true);
+                this.openBoardDialog();
+            } else if (act === 'toggle') {
                 if (this.board) this.removeBoard();
                 else this.setBoardMode(true);
                 this.boardPlan = this.computeBoardPlan();
@@ -4296,7 +4418,7 @@
                 this.renderBoardLayer();
                 this.dom.boardBody.querySelectorAll('.board-position').forEach(li =>
                     li.classList.toggle('focus', Number(li.dataset.boardFocus) === this.boardFocus));
-            } else if (act === 'tile' || act === 'check') {
+            } else if (act === 'tile' || act === 'check' || act === 'ends') {
                 this.downloadBoardFile(act, n, btn);
             }
         }
@@ -4309,8 +4431,9 @@
             btn.disabled = true;
             if (status) status.textContent = `Preparing position ${n}…`;
             try {
-                const out = kind === 'check' ? await this.boardCheckGcode(plan, tile) : await this.boardTileGcode(plan, tile);
-                const name = kind === 'check' ? `board-position-${n}-alignment-check.gc` : `board-position-${n}-of-${plan.tiles.length}.gc`;
+                const out = kind === 'ends' ? await this.boardEndsGcode(plan, tile) : kind === 'check' ? await this.boardCheckGcode(plan, tile) : await this.boardTileGcode(plan, tile);
+                const base = plan.plates ? 'plate' : 'board-position';
+                const name = kind === 'ends' ? `${base}-${n}-4-ends-alignment.gc` : kind === 'check' ? `${base}-${n}-alignment-check.gc` : `${base}-${n}-of-${plan.tiles.length}.gc`;
                 this.downloadGC(out.text, name);
                 if (status) status.textContent = out.warning || `Downloaded ${name}.`;
                 if (out.warning) alert(out.warning);
@@ -4323,7 +4446,8 @@
 
         // Laser coordinates for one position, with any measured correction, plus
         // a check that every move stays inside the laser's work area.
-        boardWriter(tile) {
+        boardWriter(tile, plan) {
+            const origin = plan.tiles[0].win;
             const laser = { w: this.laser.x, h: this.laser.y };
             const corr = this.boardCorrection(tile);
             const box = { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity };
@@ -4335,7 +4459,10 @@
                 return `X${fmt(p[0])} Y${fmt(p[1])}`;
             };
             const outside = () => box.x1 < -0.01 || box.y1 < -0.01 || box.x2 > laser.w + 0.01 || box.y2 > laser.h + 0.01;
-            const header = [
+            const header = this.boardJob.plates ? [
+                `; Tiled with ${fmt(laser.w)} x ${fmt(laser.h)} mm build plates`,
+                `; This plate sits ${fmt(tile.win.x - origin.x)} mm to the right and ${fmt(tile.win.y - origin.y)} mm to the front of plate 1`
+            ] : [
                 `; Board ${fmt(this.board.x)} x ${fmt(this.board.y)} mm, laser work area ${fmt(laser.w)} x ${fmt(laser.h)} mm`,
                 `; Work area front-left corner: ${fmt(tile.win.x)} mm from the board's left edge, ${fmt(this.board.y - tile.win.y - tile.win.h)} mm from its bottom edge`
             ];
@@ -4362,7 +4489,7 @@
 
         // Visit each alignment point: mark a faint cross there, park on it, and
         // (with pausing on) wait for the laser's button.
-        boardPointMoves(points, w) {
+        boardPointMoves(points, w, pause = this.boardJob.pause) {
             const j = this.boardJob, S = Math.round(j.checkPower * 10), F = fmt(j.checkSpeed), r = 1.5;
             const out = [];
             points.forEach((p, k) => {
@@ -4370,7 +4497,7 @@
                     `G0 ${w.pt(p.x - r, p.y)} S0`, `G1 ${w.pt(p.x + r, p.y)} S${S} F${F}`,
                     `G0 ${w.pt(p.x, p.y - r)} S0`, `G1 ${w.pt(p.x, p.y + r)} S${S} F${F}`,
                     `G0 ${w.pt(p.x, p.y)} S0`);
-                if (j.pause) out.push(`; Laser is over point ${k + 1} of ${points.length}. Press the laser's button to go on.`, 'M5', 'M0', 'M3');
+                if (pause) out.push(`; Laser is over point ${k + 1} of ${points.length}. Press the laser's button to go on.`, 'M5', 'M0', 'M3');
             });
             return out;
         }
@@ -4418,9 +4545,9 @@
             const mine = split[tile.n - 1];
             const points = V.alignPoints(split, plan, tile.n - 1, { marginX: this.boardJob.marginX });
             const j = this.boardJob;
-            const w = this.boardWriter(tile);
+            const w = this.boardWriter(tile, plan);
             const out = [`; LaserEngraving board job: position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
-                tile.alignHoles.length ? `; Line up on holes ${tile.alignHoles.map(h => h.label).join(' and ')} before running this file` : (tile.n === 1 ? '; First position' : '; No alignment holes: place the work area by the front-left corner given above'),
+                tile.alignHoles.length ? `; Line up on holes ${tile.alignHoles.map(h => h.label).join(' and ')} before running this file` : (tile.n === 1 ? '; First position' : (plan.plates ? '; Line up on the ends of the last cuts before running this file' : '; No alignment holes: place the work area by the front-left corner given above')),
                 'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8'];
             if (points.length) out.push(...this.boardPointMoves(points, w));
             const preview = [...this.boardFrameMoves(mine, tile, w), ...this.boardOutlineMoves(mine, split, w)];
@@ -4455,12 +4582,28 @@
             return { text: out.join('\n'), warning };
         }
 
+        // Goes to the outermost points of what this position burns and always
+        // waits at each one until the laser's button is pressed.
+        async boardEndsGcode(plan, tile) {
+            const points = V.endPoints((await this.boardSplit(plan))[tile.n - 1]);
+            if (!points.length) throw new Error(`Position ${tile.n} has nothing to burn, so it has no ends to line up.`);
+            const w = this.boardWriter(tile, plan);
+            const out = [`; LaserEngraving board job: 4 ends alignment for position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
+                `; Goes to ${points.length} end points of this position's work, marks a faint ${fmt(this.boardJob.checkPower)}% cross and waits at each.`,
+                "; Check the spot, then press the laser's button to go to the next one.",
+                'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8', '; Design',
+                ...this.boardPointMoves(points, w, true),
+                'M5', 'M9', 'G0 X0 Y0'];
+            const warning = w.outside() ? 'The 4 ends alignment goes outside the laser work area: check the run-up room and laser size.' : '';
+            return { text: out.join('\n'), warning };
+        }
+
         async boardCheckGcode(plan, tile) {
             const split = await this.boardSplit(plan);
             const points = V.alignPoints(split, plan, tile.n - 1, { marginX: this.boardJob.marginX });
-            if (!points.length) throw new Error(`Position ${tile.n} has no alignment points: no cut from an earlier position reaches it and there are no holes.`);
+            if (!points.length) throw new Error(`Position ${tile.n} has no alignment points: no cut from an earlier position reaches it and there are no holes. Use the 4 ends alignment instead.`);
             const j = this.boardJob;
-            const w = this.boardWriter(tile);
+            const w = this.boardWriter(tile, plan);
             const out = [`; LaserEngraving board job: alignment check for position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
                 `; Visits ${points.length} points and marks a faint ${fmt(j.checkPower)}% cross at each${j.pause ? ", waiting for the laser's button between points" : ''}.`,
                 '; Nudge the laser until every cross sits on its point.',

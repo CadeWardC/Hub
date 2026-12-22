@@ -218,3 +218,33 @@ test('an attribute written twice on one element is kept once', () => {
     const fine = `<?xml version='1.0'?><!-- <p a="1" a="2"> --><svg a="1"><g a="1" data-a='a="1" a="2"'/><text>x a="1" a="2"</text></svg>`;
     assert.equal(f(fine), fine);
 });
+
+test('build plates sit side by side at full size and lose nothing', () => {
+    const laser = { w: 400, h: 400 };
+    const size = V.plateBoard(2, 2, laser, 5, 1.5);
+    assert.deepEqual(size, { w: 790, h: 797 });
+    const x0 = 77.5, y0 = 195.3, x1 = 712.5, y1 = 601.7;
+    const plan = V.planPlates({ board: size, laser, items: [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }], marginX: 5, marginY: 1.5 });
+    assert.deepEqual(plan.tiles.map(t => [t.win.x, t.win.y]), [[0, 0], [390, 0], [390, 397], [0, 397]]);
+    const outline = { segs: [[x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]].map(([a, b, c, d]) => ({ x0: a, y0: b, x1: c, y1: d, s: 1000, f: 300 })) };
+    const split = V.splitRuns([outline], plan, { marginX: 5, marginY: 1.5 });
+    const len = split.flat().flatMap(r => r.segs).filter(g => g.s > 0).reduce((s, g) => s + Math.hypot(g.x1 - g.x0, g.y1 - g.y0), 0);
+    close(len, 2 * (x1 - x0 + y1 - y0), 1e-6);
+    // Later plates can line up on where earlier cuts ended.
+    for (let i = 1; i < 4; i++) assert.ok(V.alignPoints(split, plan, i, { marginX: 5 }).length >= 1);
+    // Exactly two plates wide stays two plates; off to the left adds plates.
+    const cols = (x, w) => V.planPlates({ laser, items: [{ x, y: 10, w, h: 100 }], marginX: 5, marginY: 1.5 }).cols;
+    assert.equal(cols(5, 780), 2);
+    assert.equal(cols(-20, 100), 2);
+});
+
+test('the four ends of a position are its outermost points', () => {
+    const run = pts => ({ segs: pts.slice(1).map((p, i) => ({ x0: pts[i][0], y0: pts[i][1], x1: p[0], y1: p[1], s: 500, f: 100 })) });
+    const ends = pts => V.endPoints([run(pts)]);
+    const box = ends([[10, 10], [110, 10], [110, 60], [10, 60], [10, 10]]);
+    assert.deepEqual(box.map(p => [p.x, p.y]), [[10, 60], [10, 10], [110, 10], [110, 60]]);
+    assert.match(box[0].label, /front left/);
+    assert.equal(ends([[50, 0], [100, 50], [50, 100], [0, 50], [50, 0]]).length, 4);
+    assert.equal(ends([[0, 0], [100, 0]]).length, 2);
+    assert.deepEqual(V.endPoints([]), []);
+});

@@ -1614,6 +1614,7 @@ body {
     letter-spacing: 0.06em;
     color: #a1a1aa;
 }
+.board-mode { margin-bottom: 0.6rem; }
 .board-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;

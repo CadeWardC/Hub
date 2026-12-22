@@ -648,6 +648,46 @@
     //   edge (scan run-up); holeD: hole diameter; gap: hole clearance from parts;
     //   edge: hole clearance from the board edge.
     // Returns { design, cols, rows, tiles: [{ n, name, rect, win, alignHoles, cutHoles }], holes, links, warnings }.
+    // Build plates laid side by side from the canvas corner until they cover the
+    // design. Neighbouring plates overlap only by the margins, so every position
+    // burns a full plate. Same result shape as planBoard, without holes.
+    function plateGrid(D, laser, mX, mY) {
+        const uw = laser.w - 2 * mX, uh = laser.h - 2 * mY;
+        if (uw <= 0 || uh <= 0) return null;
+        const span = (lo, size, m, u) => {
+            const a = Math.floor((lo - m) / u + 1e-6);
+            return [a, Math.max(a, Math.ceil((lo + size - m) / u - 1e-6) - 1)];
+        };
+        const [c0, c1] = span(D.x, D.w, mX, uw), [r0, r1] = span(D.y, D.h, mY, uh);
+        return { uw, uh, c0, c1, r0, r1 };
+    }
+
+    // Canvas size that holds `cols` x `rows` plates.
+    function plateBoard(cols, rows, laser, mX, mY) {
+        return { w: cols * (laser.w - 2 * mX) + 2 * mX, h: rows * (laser.h - 2 * mY) + 2 * mY };
+    }
+
+    function planPlates(o) {
+        const laser = o.laser, items = o.items || [];
+        const mX = o.marginX != null ? o.marginX : 5, mY = o.marginY != null ? o.marginY : 1.5;
+        const none = w => ({ tiles: [], holes: [], links: [], warnings: [w] });
+        if (!items.length) return none('Pick an SVG to tile first.');
+        const D = unionBox(items), g = plateGrid(D, laser, mX, mY);
+        if (!g) return none('The laser work area is too small.');
+        const cols = g.c1 - g.c0 + 1, rows = g.r1 - g.r0 + 1;
+        const tiles = [];
+        for (let row = 0; row < rows; row++) {
+            for (let i = 0; i < cols; i++) {
+                const col = row % 2 ? cols - 1 - i : i;
+                const x = (g.c0 + col) * g.uw, y = (g.r0 + row) * g.uh;
+                tiles.push({ n: tiles.length + 1, col, row, name: tileName(col, row, cols, rows),
+                    rect: { x: x + mX, y: y + mY, w: g.uw, h: g.uh }, win: { x, y, w: laser.w, h: laser.h },
+                    alignHoles: [], cutHoles: [] });
+            }
+        }
+        return { design: D, cols, rows, tiles, holes: [], links: [], warnings: [], laser, board: o.board, plates: true };
+    }
+
     function planBoard(o) {
         const board = o.board, laser = o.laser, items = o.items || [];
         const mX = o.marginX != null ? o.marginX : 5, mY = o.marginY != null ? o.marginY : 1.5;
@@ -964,6 +1004,43 @@
         return pts.map((p, k) => ({ x: p.x, y: p.y, kind: p.kind, label: `${k + 1}: ${p.what}` }));
     }
 
+    // The outermost points of what one position burns (`mine`, its runs): up to
+    // four, spread as far apart as possible, so a rectangle gives its corners.
+    // Ordered around the work from the front-left one.
+    function endPoints(mine) {
+        const pts = [];
+        for (const r of mine) for (const s of powered(r)) pts.push([s.x0, s.y0], [s.x1, s.y1]);
+        if (!pts.length) return [];
+        // Farthest burned point in each of 16 directions.
+        const cand = [];
+        for (let k = 0; k < 16; k++) {
+            const c = Math.cos(k * Math.PI / 8 + Math.PI / 4), s = Math.sin(k * Math.PI / 8 + Math.PI / 4);
+            let best = pts[0], bv = -Infinity;
+            for (const p of pts) { const v = p[0] * c + p[1] * s; if (v > bv + 1e-6) { bv = v; best = p; } }
+            cand.push(best);
+        }
+        const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+        let out = [cand[0]], far = 0;
+        for (const a of cand) for (const b of cand) if (dist(a, b) > far) { far = dist(a, b); out = [a, b]; }
+        while (out.length < 4) {
+            let next = null, gap = 1;
+            for (const p of cand) {
+                const d = Math.min(...out.map(q => dist(p, q)));
+                if (d > gap + 1e-6) { gap = d; next = p; }
+            }
+            if (!next) break;
+            out.push(next);
+        }
+        const cx = out.reduce((t, p) => t + p[0], 0) / out.length, cy = out.reduce((t, p) => t + p[1], 0) / out.length;
+        // Angle from the front-left diagonal (Y is down), going round the work.
+        const turn = p => { const a = Math.atan2(p[1] - cy, p[0] - cx) - 3 * Math.PI / 4 + 0.7; return (a + 4 * Math.PI) % (2 * Math.PI); };
+        out.sort((a, b) => turn(a) - turn(b));
+        return out.map((p, k) => {
+            const side = `${p[1] > cy + 1e-6 ? 'front' : p[1] < cy - 1e-6 ? 'back' : ''} ${p[0] < cx - 1e-6 ? 'left' : p[0] > cx + 1e-6 ? 'right' : ''}`.trim();
+            return { x: p[0], y: p[1], kind: 'corner', label: `${k + 1}: ${side ? side + ' end' : 'end'} of this position's work` };
+        });
+    }
+
     const fmtNum = v => String(Math.round(v * 10) / 10);
 
     // ---------- Position -> machine coordinates ----------
@@ -1001,7 +1078,7 @@
 
     const api = {
         parseTransform, pathToSubpaths, parseSvgElement, parseSvgText, dropRepeatedAttributes, burnBounds, normColor, lengthToMM,
-        scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, splitRuns,
+        scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, planPlates, plateGrid, plateBoard, endPoints, splitRuns,
         toMachine, correction, circlePoints, unionBox, isLineRun, cutRunTest, alignPoints
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
