@@ -155,3 +155,19 @@ test('a shade test burns every patch, turned or not, and stays out of the job', 
     assert.equal(files[1].name, 'engrave.gc');
     assert.doesNotMatch(files[1].text, /shadetest/);
 });
+
+test('text in a font this device lacks blocks the export until another is picked', async () => {
+    const app = Object.create(CADApp.prototype);
+    const files = [], focused = [];
+    const text = { id: 1, name: 'T', type: 'text', text: 'Hi', font: 'Curly', fontSize: 10, x: 5, y: 5, width: 10, height: 12, mode: 'engrave', power: 20, speed: 900, passes: 1 };
+    Object.assign(app, { bed: { x: 100, y: 100 }, board: null, dom: {}, selectedId: null, objects: [text], userFonts: {},
+        fontCache: new Map([['Curly', false]]), generateTextMoves: () => ['G0 X5 Y90', 'G1 X9 S200 F900', 'M5'],
+        focusNumbers: o => focused.push(o), downloadGC: t => files.push(t) });
+    await app.exportGC();
+    assert.equal(files.length, 0);
+    assert.deepEqual(focused, [text]);
+    assert.match(app.needsText([text]), /font this device doesn't have/);
+    text.font = '';
+    await app.exportGC();
+    assert.equal(files.length, 1);
+});

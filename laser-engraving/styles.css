@@ -1358,3 +1358,5 @@ button:focus-visible, summary:focus-visible, select:focus-visible {
 .shade-row input:focus { border-color: #fafafa; }
 .shade-row input.needs { border-color: #fbbf24; }
 .shade-row input.needs::placeholder { color: #fbbf24; opacity: 0.9; }
+
+.preset-pick.needs { border-color: #fbbf24; }

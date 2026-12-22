@@ -79,6 +79,17 @@
 
     const PROJECT_FORMAT = 'laserengraving-project';
     const PROJECT_VERSION = 1;
+    const FONTS_KEY = 'laserEngraving_fonts';
+    // Fonts that come with Windows, Mac, iPhone/iPad, Android or Office. The list
+    // only shows the ones this device has.
+    const CURSIVE_FONTS = ['Snell Roundhand', 'Edwardian Script ITC', 'Kunstler Script', 'Palace Script MT', 'Vivaldi',
+        'Vladimir Script', 'Zapfino', 'Savoye LET', 'Apple Chancery', 'Monotype Corsiva', 'Gabriola', 'French Script MT',
+        'Script MT Bold', 'Brush Script MT', 'Freestyle Script', 'Segoe Script', 'Lucida Handwriting', 'Lucida Calligraphy',
+        'Curlz MT', 'Harlow Solid Italic', 'Dancing Script', 'Bradley Hand', 'Bradley Hand ITC', 'Mistral', 'Ink Free', 'Noteworthy'];
+    const OTHER_FONTS = ['Arial', 'Arial Black', 'Arial Rounded MT Bold', 'Impact', 'Verdana', 'Trebuchet MS', 'Comic Sans MS',
+        'Times New Roman', 'Georgia', 'Garamond', 'Palatino Linotype', 'Palatino', 'Baskerville', 'Copperplate', 'Papyrus',
+        'Chalkduster', 'Marker Felt', 'Courier New', 'Consolas'];
+    const cleanFontName = name => String(name).replace(/["'\\;<>{}]/g, '').trim();
     const OBJECT_TYPES = ['rect', 'ellipse', 'image', 'text', 'polyline', 'vector', 'shadetest'];
     const BOARD_KEY = 'laserEngraving_board';
     const V = window.LaserVector;
@@ -352,6 +363,9 @@
             this.keys = { space: false };
             this.listeners = [];
             this.presets = this.loadPresets();
+            this.userFonts = {};         // name -> font file (base64)
+            this.deviceFonts = [];       // every installed font, once the user allowed it
+            this.lastFont = '';
             this.undoStack = [];
             this.redoStack = [];
             this.snapSize = 1;
@@ -371,6 +385,7 @@
             this.fitToView();
             this.render();
             this.renderFileStatus();
+            try { this.loadUserFonts(JSON.parse(localStorage.getItem(FONTS_KEY) || '{}')); } catch (_e) {}
         }
 
         destroy() {
@@ -538,6 +553,11 @@
             // Upload image
             this.on(document.getElementById('tool-upload'), 'click', () => {
                 this.dom.imageInput.click();
+            });
+            const fontInput = document.getElementById('font-input');
+            this.on(fontInput, 'change', () => {
+                if (fontInput.files[0]) this.addFontFile(fontInput.files[0]);
+                fontInput.value = '';
             });
             this.on(this.dom.imageInput, 'change', (e) => this.handleImageUpload(e));
 
@@ -832,6 +852,7 @@
                         x: w.x,
                         y: w.y,
                         text: text.trim(),
+                        font: this.lastFont,
                         fontSize: 10,
                         width: 0,
                         height: 0,
@@ -1571,7 +1592,7 @@
         readiness() {
             const needs = [], ready = [], tests = [];
             for (const o of this.objects) {
-                const st = S.state(o);
+                const st = S.state(o) === 'ready' && this.missingFont(o) ? 'needs' : S.state(o);
                 if (o.type === 'shadetest') {
                     if (st !== 'hidden') tests.push(o);
                     continue;
@@ -1589,6 +1610,8 @@
         }
 
         needsText(needs) {
+            const noFont = needs.find(o => !S.needs(o).length);
+            if (noFont) return `“${noFont.name}” uses a font this device doesn't have.`;
             return needs.length === 1 ? `“${needs[0].name}” still needs power and speed.`
                 : `${needs.length} items still need power and speed.`;
         }
@@ -1602,11 +1625,13 @@
                 const o = this.objects.find(x => x.id === Number(el.dataset.id));
                 const label = el.querySelector('.item-state');
                 if (!o || !label) continue;
-                const st = S.state(o), left = S.needs(o).length;
+                const noFont = S.state(o) === 'ready' && this.missingFont(o);
+                const st = noFont ? 'needs' : S.state(o), left = S.needs(o).length;
                 const on = o.type === 'vector' ? o.ops.filter(op => op.op !== 'off') : [o];
                 label.className = `item-state ${st}`;
                 label.textContent = st === 'hidden' ? 'Hidden, not exported'
                     : st === 'off' ? 'Nothing to burn'
+                    : noFont ? 'Font not on this device'
                     : st === 'needs' ? (on.length > 1 ? `${left} of ${on.length} colours need numbers` : 'Needs numbers')
                     : on.length > 1 ? `${on.length} colours set`
                     : o.type === 'shadetest' ? 'Test, exported on its own'
@@ -1633,7 +1658,8 @@
         focusNumbers(obj) {
             if (!obj) return;
             if (this.selectedId !== obj.id) this.selectObject(obj.id);
-            const el = Array.from(this.dom.panelBody.querySelectorAll('[data-required]')).find(x => this.isEmptyNumber(x));
+            const el = Array.from(this.dom.panelBody.querySelectorAll('[data-required]')).find(x => this.isEmptyNumber(x))
+                || (this.missingFont(obj) ? document.getElementById('prop-font') : null);
             if (!el) return;
             el.scrollIntoView({ block: 'center' });
             el.focus();
@@ -1913,6 +1939,7 @@
                 numbers = `
                     ${obj.type === 'text' ? `
                     <div class="prop-row"><label for="prop-text">Text</label><input type="text" id="prop-text" value="${escapeHtml(obj.text || '')}"></div>
+                    ${this.fontSelectHTML(obj)}
                     ${field('prop-fontsize', 'Letter size (mm)', obj.fontSize || 10)}` : ''}
                     ${shape ? toggle('set-mode', obj.mode, [['cut', 'Outline'], ['engrave', 'Fill in']]) : ''}
                     ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Smooth'], ['sections', 'Sections']]) + this.pictureStyleHTML(obj) : ''}
@@ -2030,6 +2057,7 @@
                 if (preset) preset.value = '';
                 return;
             }
+            if (id === 'prop-font') { this.setFont(obj, e.target.value); return; }
             if (id === 'prop-text') {
                 const oldText = obj.text;
                 obj.text = e.target.value;
@@ -2107,6 +2135,8 @@
                 if (!obj) return;
                 if (act === 'duplicate') { this.duplicateLayer(obj.id); return; }
                 if (act === 'export-test') { this.exportShadeTest(obj); return; }
+                if (act === 'add-font') { document.getElementById('font-input').click(); return; }
+                if (act === 'device-fonts') { this.showDeviceFonts(); return; }
                 if (act === 'crop') { this.cropBlank(obj, e.target); return; }
                 if (act === 'even') {
                     const shades = S.evenShades(obj.shades);
@@ -2475,6 +2505,8 @@
                 nextId: this.nextId,
                 // Every number in this file was set by the user (see S.clearOldGuesses).
                 numbersSet: true,
+                // Added font files travel with the project.
+                fonts: Object.fromEntries(Object.entries(this.userFonts).filter(([n]) => this.objects.some(o => o.font === n))),
                 objects: this.objects.map(o => this.snapshotObject(o))
             }, null, 2);
         }
@@ -2631,6 +2663,7 @@
 
             // Restore objects verbatim — addObject() would renumber ids and rename layers.
             this.objects = data.objects.map(o => JSON.parse(JSON.stringify(o)));
+            this.objects.forEach(o => { if (o.font) o.font = cleanFontName(o.font); });
             this.objects.forEach(o => {
                 if (o.visible === undefined) o.visible = true;
                 if (o.passes === undefined) o.passes = 1;
@@ -2666,6 +2699,7 @@
             this.setTool('select');
             this.selectObject(null);
             this.render();
+            this.loadUserFonts(data.fonts);
             dlog('open', `applied: ${this.objects.length} objects, nextId=${this.nextId}, bed ${this.bed.x}x${this.bed.y}`,
                 this.objects.map(o => `${o.id}:${o.type}${o.rotation ? '@' + fmt(o.rotation) + '°' : ''}`));
             if (cleared) {
@@ -2876,7 +2910,10 @@
             if (obj.type === 'image') return this.generateImageMoves(obj);
             if (obj.type === 'rect') return this.generateRectMoves(obj);
             if (obj.type === 'ellipse') return this.generateEllipseMoves(obj);
-            if (obj.type === 'text') return this.generateTextMoves(obj);
+            if (obj.type === 'text') {
+                await this.fontsReady;
+                return this.generateTextMoves(obj);
+            }
             if (obj.type === 'polyline') return this.generatePolylineMoves(obj);
             if (obj.type === 'vector') return this.generateVectorMoves(obj);
             if (obj.type === 'shadetest') {
@@ -2907,18 +2944,19 @@
             const canvas = document.createElement('canvas');
             const ctx = canvas.getContext('2d');
             const pxSize = Math.max(10, obj.fontSize * 10);
-            ctx.font = `${pxSize}px sans-serif`;
+            ctx.font = this.cssFont(obj.font, pxSize);
             const metrics = ctx.measureText(obj.text || '');
-            const textW = Math.ceil(metrics.width);
-            const textH = Math.ceil(obj.fontSize * 12);
+            const ink = obj.font ? this.inkBox(obj) : null;
+            const textW = ink ? ink.w : Math.ceil(metrics.width);
+            const textH = ink ? ink.h : Math.ceil(obj.fontSize * 12);
             canvas.width = textW;
             canvas.height = textH;
-            ctx.font = `${pxSize}px sans-serif`;
+            ctx.font = this.cssFont(obj.font, pxSize);
             ctx.fillStyle = '#000';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.fillStyle = '#fff';
-            ctx.textBaseline = 'top';
-            ctx.fillText(obj.text || '', 0, 0);
+            ctx.textBaseline = ink ? 'alphabetic' : 'top';
+            ctx.fillText(obj.text || '', ink ? ink.left : 0, ink ? ink.up : 0);
             const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
             const data = imageData.data;
             
@@ -3344,7 +3382,7 @@
             } else if (obj.type === 'vector') {
                 return this.estimateVectorSeconds(obj);
             } else if (obj.type === 'text') {
-                distance = (obj.text || '').trim() ? w * Math.ceil(obj.fontSize * 12) : 0;
+                distance = (obj.text || '').trim() ? w * (obj.font ? Math.ceil(h * 10) : Math.ceil(obj.fontSize * 12)) : 0;
             } else return null;
             const seconds = distance / obj.speed * 60 * Math.max(1, Math.ceil(obj.passes || 1));
             return Number.isFinite(seconds) ? seconds : null;
@@ -3458,6 +3496,11 @@
                 const rx = o.width / 2;
                 const ry = o.height / 2;
                 return `<ellipse class="cad-object" cx="${fmt(cx)}" cy="${fmt(cy)}" rx="${fmt(rx)}" ry="${fmt(ry)}" fill="${fill}" stroke="${stroke}" stroke-width="${fmt(sw / this.scale)}" ${dash}${rt} data-id="${o.id}"/>`;
+            }
+            if (o.type === 'text' && o.font) {
+                // Same letters, box and stretch as generateTextMoves().
+                const b = this.inkBox(o);
+                return `<g class="cad-object"${rt} data-id="${o.id}"><rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="transparent"/><text transform="translate(${o.x} ${o.y}) scale(${o.width / b.w} ${o.height / b.h})" x="${b.left}" y="${b.up}" style="font-family:'${escapeHtml(o.font)}',sans-serif;font-size:${b.px}px" fill="#ffffff" fill-opacity="0.85">${escapeHtml(o.text || '')}</text></g>`;
             }
             if (o.type === 'text') {
                 return `<text class="cad-object" x="${fmt(o.x)}" y="${fmt(o.y + o.fontSize)}" font-family="sans-serif" font-size="${fmt(o.fontSize)}" fill="${o.mode === 'engrave' ? 'rgba(255,255,255,0.25)' : fill}" stroke="${stroke}" stroke-width="${fmt(sw / this.scale)}" ${dash}${rt} data-id="${o.id}">${escapeHtml(o.text || '')}</text>`;
@@ -3822,14 +3865,14 @@
                 const obj = this.objects.find(o => o.id === cmd.objId);
                 if (obj) {
                     obj[cmd.prop] = cmd.oldVal;
-                    if (cmd.prop === 'text' || cmd.prop === 'fontSize') this.measureTextObject(obj);
+                    if (['text', 'fontSize', 'font'].includes(cmd.prop)) this.measureTextObject(obj);
                     if (cmd.prop === 'test') this.sizeShadeTest(obj);
                 }
             } else if (type === 'unproperty') {
                 const obj = this.objects.find(o => o.id === cmd.objId);
                 if (obj) {
                     obj[cmd.prop] = cmd.newVal;
-                    if (cmd.prop === 'text' || cmd.prop === 'fontSize') this.measureTextObject(obj);
+                    if (['text', 'fontSize', 'font'].includes(cmd.prop)) this.measureTextObject(obj);
                     if (cmd.prop === 'test') this.sizeShadeTest(obj);
                 }
             } else if (type === 'preset') {
@@ -3865,7 +3908,149 @@
 
         // ---------- TEXT ----------
 
+        // ---------- FONTS ----------
+
+        // '' is the plain font the app always used. Other names are fonts of this
+        // device, or font files the user added (kept on the device and in projects).
+        cssFont(name, px) {
+            return `${px}px ${name ? `"${name}", ` : ''}sans-serif`;
+        }
+
+        // A missing font would silently burn as plain letters, so check for it:
+        // an installed one gives other widths than at least one fallback.
+        hasFont(name) {
+            if (!name || this.userFonts[name]) return true;
+            if (!this.fontCache) this.fontCache = new Map();
+            if (!this.fontCache.has(name)) {
+                const ctx = document.createElement('canvas').getContext('2d');
+                const width = family => {
+                    ctx.font = `72px ${family}`;
+                    return ctx.measureText('mmMwWLliI0O&fgQ').width;
+                };
+                this.fontCache.set(name, ['monospace', 'serif', 'sans-serif'].some(f => width(`"${name}", ${f}`) !== width(f)));
+            }
+            return this.fontCache.get(name);
+        }
+
+        missingFont(obj) {
+            return obj.type === 'text' && !!obj.font && !this.hasFont(obj.font);
+        }
+
+        fontSelectHTML(obj) {
+            const current = obj.font || '';
+            const groups = [
+                ['Your font files', Object.keys(this.userFonts)],
+                ['Cursive and curly', CURSIVE_FONTS.filter(f => this.hasFont(f))],
+                ['Other', ['', ...OTHER_FONTS.filter(f => this.hasFont(f))]],
+                ['All fonts on this device', this.deviceFonts]
+            ];
+            const seen = new Set();
+            const html = groups.map(([label, names]) => {
+                const own = names.filter(n => !seen.has(n) && seen.add(n));
+                return own.length ? `<optgroup label="${label}">${own.map(n =>
+                    `<option value="${escapeHtml(n)}" style="font-family:${n ? `'${escapeHtml(n)}'` : 'sans-serif'};font-size:1.15rem"${n === current ? ' selected' : ''}>${n ? escapeHtml(n) : 'Plain'}</option>`).join('')}</optgroup>` : '';
+            }).join('');
+            const missing = this.missingFont(obj);
+            return `
+                <div class="prop-row"><label for="prop-font">Font</label>
+                    <select id="prop-font" class="preset-pick${missing ? ' needs' : ''}">${seen.has(current) ? '' : `<option value="${escapeHtml(current)}" selected>${escapeHtml(current)}${missing ? ' (not on this device)' : ''}</option>`}${html}</select></div>
+                ${missing ? `<p class="needs-note">This device doesn't have “${escapeHtml(current)}”. Pick another font or add its file.</p>` : ''}
+                <div class="card-links">
+                    <button class="link-btn" data-card-act="add-font">Add a font file</button>
+                    ${typeof window.queryLocalFonts === 'function' && !this.deviceFonts.length ? '<button class="link-btn" data-card-act="device-fonts">Show all my fonts</button>' : ''}
+                </div>`;
+        }
+
+        setFont(obj, font) {
+            if ((obj.font || '') === font) return;
+            const oldVal = obj.font || '';
+            obj.font = this.lastFont = font;
+            this.measureTextObject(obj);
+            this.pushUndo({ type: 'property', objId: obj.id, prop: 'font', oldVal, newVal: font });
+            this.renderObjects();
+            this.renderSelection();
+            this.updatePropertiesPanel();
+        }
+
+        // Chrome and Edge on a computer can list every installed font, after asking.
+        async showDeviceFonts() {
+            try {
+                const fonts = await window.queryLocalFonts();
+                this.deviceFonts = [...new Set(fonts.map(f => cleanFontName(f.family)))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+            } catch (_e) { /* treated as not allowed below */ }
+            if (!this.deviceFonts.length) alert('The browser did not share your fonts. You can still add a font file.');
+            this.updatePropertiesPanel();
+        }
+
+        async registerFont(name, base64) {
+            const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+            const face = new FontFace(name, bytes.buffer);
+            await face.load();
+            document.fonts.add(face);
+            this.userFonts[name] = base64;
+            if (this.fontCache) this.fontCache.delete(name);
+        }
+
+        async addFontFile(file) {
+            const obj = this.objects.find(o => o.id === this.selectedId);
+            const name = cleanFontName(file.name.replace(/\.[^.]+$/, ''));
+            try {
+                if (!name) throw new Error('no name');
+                const url = await new Promise((resolve, reject) => {
+                    const r = new FileReader();
+                    r.onload = () => resolve(r.result);
+                    r.onerror = reject;
+                    r.readAsDataURL(file);
+                });
+                await this.registerFont(name, url.slice(url.indexOf(',') + 1));
+            } catch (_e) {
+                alert(`${file.name} could not be used. Choose a .ttf, .otf, .woff or .woff2 font.`);
+                return;
+            }
+            try { localStorage.setItem(FONTS_KEY, JSON.stringify(this.userFonts)); }
+            catch (_e) { alert(`${name} is too big to remember on this device. It works now, and is kept in projects you save.`); }
+            this.refreshText();
+            if (obj && obj.type === 'text' && this.objects.includes(obj)) this.setFont(obj, name);
+        }
+
+        loadUserFonts(fonts) {
+            const list = Object.entries(fonts || {}).filter(([n, d]) => n && n === cleanFontName(n) && typeof d === 'string' && !this.userFonts[n]);
+            if (!list.length) return this.fontsReady;
+            this.fontsReady = Promise.all([this.fontsReady, ...list.map(([n, d]) => this.registerFont(n, d).catch(() => dwarn('fonts', `could not load "${n}"`)))])
+                .then(() => this.refreshText());
+            return this.fontsReady;
+        }
+
+        // A font arrived: letters have another size now.
+        refreshText() {
+            this.objects.forEach(o => { if (o.type === 'text' && o.font) this.measureTextObject(o); });
+            this.renderObjects();
+            this.renderSelection();
+            this.updatePropertiesPanel();
+        }
+
+        // Outer edges of the letters themselves, in 0.1 mm pixels. Curly letters
+        // reach past the space they are set in, so that space would cut them off.
+        inkBox(obj) {
+            const ctx = document.createElement('canvas').getContext('2d');
+            const px = Math.max(10, obj.fontSize * 10);
+            ctx.font = this.cssFont(obj.font, px);
+            const m = ctx.measureText(obj.text || '');
+            const left = Math.ceil(m.actualBoundingBoxLeft) + 1, up = Math.ceil(m.actualBoundingBoxAscent) + 1;
+            return {
+                px, left, up,
+                w: Math.max(1, left + Math.ceil(m.actualBoundingBoxRight) + 1),
+                h: Math.max(1, up + Math.ceil(m.actualBoundingBoxDescent) + 1)
+            };
+        }
+
         measureTextObject(obj) {
+            if (obj.font) {
+                const b = this.inkBox(obj);
+                obj.width = b.w / 10;
+                obj.height = b.h / 10;
+                return;
+            }
             const canvas = document.createElement('canvas');
             const ctx = canvas.getContext('2d');
             const pxSize = Math.max(10, obj.fontSize * 10);
