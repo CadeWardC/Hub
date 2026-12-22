@@ -722,66 +722,57 @@
                     canvas.width = img.naturalWidth;
                     canvas.height = img.naturalHeight;
                     ctx.drawImage(img, 0, 0);
-                    const visible = getVisibleImageBounds(ctx.getImageData(0, 0, canvas.width, canvas.height));
+                    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const visible = getVisibleImageBounds(pixels), art = getArtBounds(pixels);
                     if (!visible) {
                         alert('This image is fully transparent. Choose an image with visible artwork.');
                         return;
                     }
-                    const maxDim = 800;
-                    let dw = visible.width;
-                    let dh = visible.height;
-                    if (dw > maxDim || dh > maxDim) {
-                        const ratio = Math.min(maxDim / dw, maxDim / dh);
-                        dw = Math.max(1, Math.round(dw * ratio));
-                        dh = Math.max(1, Math.round(dh * ratio));
-                    }
-                    canvas.width = dw;
-                    canvas.height = dh;
-                    
-                    // Create grayscale version
-                    ctx.drawImage(img, visible.x, visible.y, visible.width, visible.height, 0, 0, dw, dh);
-                    const grayImageData = ctx.getImageData(0, 0, dw, dh);
-                    const data = grayImageData.data;
-                    for (let i = 0; i < data.length; i += 4) {
-                        const g = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-                        data[i] = g;
-                        data[i + 1] = g;
-                        data[i + 2] = g;
-                    }
-                    ctx.putImageData(grayImageData, 0, 0);
-                    const grayscaleHref = canvas.toDataURL('image/png');
+                    // Size, pixels and place of the picture made from one part of the file.
+                    const picture = part => {
+                        const ratio = Math.min(1, 800 / Math.max(part.width, part.height));
+                        const dw = canvas.width = Math.max(1, Math.round(part.width * ratio));
+                        const dh = canvas.height = Math.max(1, Math.round(part.height * ratio));
 
-                    // Create dithered version from grayscale
-                    ditherImageData(grayImageData);
-                    ctx.putImageData(grayImageData, 0, 0);
-                    const ditheredHref = canvas.toDataURL('image/png');
+                        // Create grayscale version
+                        ctx.drawImage(img, part.x, part.y, part.width, part.height, 0, 0, dw, dh);
+                        const grayImageData = ctx.getImageData(0, 0, dw, dh);
+                        const data = grayImageData.data;
+                        for (let i = 0; i < data.length; i += 4) {
+                            const g = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+                            data[i] = g;
+                            data[i + 1] = g;
+                            data[i + 2] = g;
+                        }
+                        ctx.putImageData(grayImageData, 0, 0);
+                        const grayscaleHref = canvas.toDataURL('image/png');
 
-                    const aspect = visible.width / visible.height;
-                    const cx = this.bed.x / 2;
-                    const cy = this.bed.y / 2;
-                    let w = 100;
-                    let h = w / aspect;
-                    if (h > 100) {
-                        h = 100;
-                        w = h * aspect;
-                    }
+                        // Create dithered version from grayscale
+                        ditherImageData(grayImageData);
+                        ctx.putImageData(grayImageData, 0, 0);
+                        const ditheredHref = canvas.toDataURL('image/png');
+
+                        const mm = 100 / Math.max(part.width, part.height);
+                        const width = part.width * mm, height = part.height * mm;
+                        return {
+                            x: (this.bed.x - width) / 2, y: (this.bed.y - height) / 2, width, height,
+                            href: ditheredHref, grayscaleHref, ditheredHref, pxWidth: dw, pxHeight: dh
+                        };
+                    };
                     this.addObject({
                         type: 'image',
-                        x: cx - w / 2,
-                        y: cy - h / 2,
-                        width: w,
-                        height: h,
-                        href: ditheredHref,
-                        grayscaleHref: grayscaleHref,
-                        ditheredHref: ditheredHref,
+                        ...picture(visible),
                         ditherAlphaPreserved: true,
                         engraveMode: 'dither',
                         mode: 'engrave',
-                        pxWidth: dw,
-                        pxHeight: dh,
                         power: null,
                         speed: null
                     });
+                    // Cropped from the file itself, so the artwork gets all the pixels.
+                    if (art && lotsOfBlank(art, visible)) {
+                        const full = this.objects[this.objects.length - 1];
+                        this.replaceCropped(full, { ...full, ...picture(art) });
+                    }
                     this.focusNumbers(this.objects[this.objects.length - 1]);
                 };
                 img.src = ev.target.result;
@@ -1940,6 +1931,7 @@
                 <div class="field-pair">${field('prop-w', 'Width (mm)', obj.width, locked)}${field('prop-h', 'Length (mm)', obj.height, locked)}</div>
                 ${Math.abs(scale - 1) > 0.0005 ? `<p class="panel-hint">${fmt(scale * 100)}% of the file's own size.</p>` : ''}
                 <div class="field-pair">${field('prop-x', 'From left (mm)', obj.x)}${field('prop-y', 'From top (mm)', obj.y)}</div>`}
+                ${obj.type === 'image' || obj.type === 'vector' ? '<button class="btn-quiet" data-card-act="crop">Crop blank edges</button><p class="panel-hint" id="crop-status" role="status"></p>' : ''}
                 ${field('prop-rotation', 'Turned (degrees)', normalizeAngle(obj.rotation || 0))}
                 <div class="rot-quick">
                     <button class="rot-btn" data-rotate="-90">↺ 90°</button>
@@ -1969,7 +1961,10 @@
                 <label class="board-check"><input id="prop-pause-split" type="checkbox"${obj.pauseAtSplit ? ' checked' : ''}> Or pause at the split in the normal export</label>
                 <p class="panel-hint">The laser turns off until you resume it (M0). Falcon SD-card button resume is unverified: test a small job first and keep the power on.</p>`);
 
+            const last = this.undoStack[this.undoStack.length - 1];
+            const cropped = last && last.type === 'crop' && last.after.id === obj.id;
             this.dom.panelBody.innerHTML = `
+                ${cropped ? '<p class="panel-hint">Blank edges were cropped. Undo now if you want them back.</p>' : ''}
                 <div class="item-numbers">${numbers}</div>
                 ${size}${picture}
                 <div class="card-links card-end">
@@ -2112,6 +2107,7 @@
                 if (!obj) return;
                 if (act === 'duplicate') { this.duplicateLayer(obj.id); return; }
                 if (act === 'export-test') { this.exportShadeTest(obj); return; }
+                if (act === 'crop') { this.cropBlank(obj, e.target); return; }
                 if (act === 'even') {
                     const shades = S.evenShades(obj.shades);
                     if (!shades) { this.focusNumbers(obj); return; }
@@ -3791,7 +3787,10 @@
             // un* twins apply the new ones), so those flip the other way.
             const restoring = ['move', 'resize', 'property', 'preset'].includes(cmd.type);
             const type = restoring === !!reverse ? cmd.type : this.invertType(cmd.type);
-            if (type === 'outline') {
+            if (type === 'crop') {
+                const to = reverse ? cmd.before : cmd.after;
+                this.objects = this.objects.map(o => o.id === to.id ? this.snapshotObject(to) : o);
+            } else if (type === 'outline') {
                 if (reverse) {
                     const ids = new Set(cmd.objects.map(o => o.id));
                     this.objects = this.objects.filter(o => !ids.has(o.id));
@@ -3987,6 +3986,106 @@
 
         // ---------- SVG (VECTOR) OBJECTS ----------
 
+        // ---------- CROPPING BLANK EDGES ----------
+
+        // Swaps an item for its cropped self as one undo step.
+        replaceCropped(obj, next) {
+            this.pushUndo({ type: 'crop', before: this.snapshotObject(obj), after: this.snapshotObject(next) });
+            this.objects = this.objects.map(o => o === obj ? next : o);
+            this.renderObjects();
+            this.renderSelection();
+            this.renderLayersPanel();
+            this.updatePropertiesPanel();
+        }
+
+        // Place of a part (0-1 of the item's box) so that the artwork stays
+        // exactly where it is, also on a turned item.
+        cropPlace(obj, fx, fy, fw, fh) {
+            const c = this.toWorld(obj, obj.x + (fx + fw / 2) * obj.width, obj.y + (fy + fh / 2) * obj.height);
+            const width = obj.width * fw, height = obj.height * fh;
+            return { x: c.x - width / 2, y: c.y - height / 2, width, height };
+        }
+
+        // The SVG without its blank page edges, or null when there is nothing to
+        // cut. A white rectangle behind the whole page counts as blank unless it
+        // was given numbers to burn.
+        croppedVector(obj) {
+            const page = { width: obj.natW, height: obj.natH }, tol = 0.01;
+            const layers = [], ops = [];
+            obj.layers.forEach((L, i) => {
+                let shapes = L.shapes;
+                if (L.kind === 'fill' && L.color === '#ffffff' && obj.ops[i].op === 'off') {
+                    shapes = shapes.filter(sh => {
+                        if (sh.rings.length !== 1 || sh.rings[0].length > 10) return true;
+                        const b = V.layersBBox([{ shapes: [sh] }]);
+                        return b.x > tol || b.y > tol || b.x + b.w < page.width - tol || b.y + b.h < page.height - tol;
+                    });
+                }
+                if (!shapes.length) return;
+                layers.push(shapes === L.shapes ? L : { ...L, shapes });
+                ops.push(obj.ops[i]);
+            });
+            const geo = V.layersBBox(layers);
+            if (!geo) return null;
+            // Artwork outside the page never makes the box bigger; a single
+            // straight line keeps the page's size across it.
+            const side = (from, size, whole) => {
+                const a = Math.max(0, from), b = Math.min(whole, from + size);
+                return b - a > 0.1 ? [a, b - a] : [0, whole];
+            };
+            const [x, w] = side(geo.x, geo.w, page.width), [y, h] = side(geo.y, geo.h, page.height);
+            if (w > page.width - tol && h > page.height - tol) return null;
+            const shift = r => r.map((v, i) => Math.round((v - (i % 2 ? y : x)) * 1000) / 1000);
+            return {
+                ...obj,
+                ...this.cropPlace(obj, x / page.width, y / page.height, w / page.width, h / page.height),
+                natW: w, natH: h, ops,
+                geomBox: { x: geo.x - x, y: geo.y - y, w: geo.w, h: geo.h },
+                layers: layers.map(L => ({ ...L, shapes: L.shapes.map(sh => ({ ...sh, rings: sh.rings.map(shift) })) }))
+            };
+        }
+
+        async croppedImage(obj) {
+            const load = href => new Promise((resolve, reject) => {
+                const img = new Image();
+                img.onload = () => resolve(img);
+                img.onerror = () => reject(new Error('The picture could not be read.'));
+                img.src = href;
+            });
+            const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+            const grey = await load(obj.grayscaleHref || obj.href);
+            const W = canvas.width = grey.naturalWidth, H = canvas.height = grey.naturalHeight;
+            ctx.drawImage(grey, 0, 0);
+            const b = getArtBounds(ctx.getImageData(0, 0, W, H));
+            if (!b || (b.width === W && b.height === H)) return null;
+            const next = { ...obj, ...this.cropPlace(obj, b.x / W, b.y / H, b.width / W, b.height / H), pxWidth: b.width, pxHeight: b.height };
+            for (const key of ['href', 'grayscaleHref', 'ditheredHref']) {
+                if (!obj[key]) continue;
+                const img = await load(obj[key]);
+                canvas.width = b.width;
+                canvas.height = b.height;
+                ctx.drawImage(img, b.x, b.y, b.width, b.height, 0, 0, b.width, b.height);
+                next[key] = canvas.toDataURL('image/png');
+            }
+            return next;
+        }
+
+        async cropBlank(obj, button) {
+            const status = document.getElementById('crop-status');
+            button.disabled = true;
+            try {
+                const before = JSON.stringify(obj);
+                const next = obj.type === 'image' ? await this.croppedImage(obj) : this.croppedVector(obj);
+                if (!next) status.textContent = 'There are no blank edges to crop.';
+                // Changed or removed while the picture was being read: leave it.
+                else if (this.objects.includes(obj) && JSON.stringify(obj) === before) this.replaceCropped(obj, next);
+            } catch (err) {
+                status.textContent = err.message || 'Could not crop this.';
+            } finally {
+                button.disabled = false;
+            }
+        }
+
         async importSvgFiles(files) {
             let placed = 0;
             for (const file of files) {
@@ -4020,6 +4119,15 @@
                     layers, ops: layers.map(L => S.blankOp(L.kind, L.color)),
                     warnings: parsed.warnings, mode: 'cut', power: null, speed: null
                 });
+                // Files added together may share one page, so those keep lining up.
+                if (files.length === 1) {
+                    const full = this.objects[this.objects.length - 1], next = this.croppedVector(full);
+                    if (next && lotsOfBlank(next, full)) {
+                        next.x = (this.bed.x - next.width) / 2;
+                        next.y = (this.bed.y - next.height) / 2;
+                        this.replaceCropped(full, next);
+                    }
+                }
                 placed++;
             }
             if (placed) {
@@ -4945,6 +5053,28 @@
             }
         }
         return right < 0 ? null : { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
+    }
+
+    // Bounds of what is not white (or see-through): white is never worth burning.
+    // Null when the picture is blank.
+    function getArtBounds({ data, width, height }) {
+        let left = width, top = height, right = -1, bottom = -1;
+        for (let y = 0; y < height; y++) {
+            for (let x = 0; x < width; x++) {
+                const i = (y * width + x) * 4;
+                if (data[i + 3] < 10 || 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2] >= 245) continue;
+                left = Math.min(left, x);
+                top = Math.min(top, y);
+                right = Math.max(right, x);
+                bottom = Math.max(bottom, y);
+            }
+        }
+        return right < 0 ? null : { x: left, y: top, width: right - left + 1, height: bottom - top + 1 };
+    }
+
+    // Uploads are cropped by themselves when over a tenth of a side is blank.
+    function lotsOfBlank(art, full) {
+        return art.width < full.width * 0.9 || art.height < full.height * 0.9;
     }
 
     function ditherImageData(imageData) {

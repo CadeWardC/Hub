@@ -4,11 +4,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync(__dirname + '/script.js', 'utf8');
-const context = { window: {}, document: { addEventListener() {}, getElementById() { return null; } }, console };
+const context = { window: { LaserVector: require('./vector.js') }, document: { addEventListener() {}, getElementById() { return null; } }, console };
 vm.createContext(context);
 vm.runInContext(source.replace('document.addEventListener(\'DOMContentLoaded\', init);',
-    'window.testing = { traceOutlineMask, ditherImageData, getVisibleImageBounds, CADApp };'), context);
-const { traceOutlineMask, ditherImageData, getVisibleImageBounds, CADApp } = context.window.testing;
+    'window.testing = { traceOutlineMask, ditherImageData, getVisibleImageBounds, getArtBounds, lotsOfBlank, CADApp };'), context);
+const { traceOutlineMask, ditherImageData, getVisibleImageBounds, getArtBounds, lotsOfBlank, CADApp } = context.window.testing;
 const mask = (w, h, predicate) => Uint8Array.from({ length: w * h }, (_, i) => +predicate(i % w, Math.floor(i / w)));
 
 test('image dimensions exclude transparent margins and include faint edge pixels', () => {
@@ -82,4 +82,34 @@ test('outline paths rotate with their image, export closed G-code, and undo toge
     app.applyCommand(command, false);
     assert.equal(app.objects.length, 2);
     assert.equal(JSON.stringify(app.objects[1].points), JSON.stringify(outline.points));
+});
+
+test('white and see-through edges are blank, faint artwork is not', () => {
+    const data = new Uint8ClampedArray(10 * 8 * 4).fill(255);
+    const put = (x, y, g, a) => data.set([g, g, g, a], (y * 10 + x) * 4);
+    put(0, 0, 0, 5);
+    put(9, 7, 250, 255);
+    assert.equal(getArtBounds({ data, width: 10, height: 8 }), null);
+    put(3, 2, 240, 255);
+    put(6, 5, 0, 255);
+    assert.deepEqual({ ...getArtBounds({ data, width: 10, height: 8 }) }, { x: 3, y: 2, width: 4, height: 4 });
+    assert.equal(lotsOfBlank({ width: 95, height: 95 }, { width: 100, height: 100 }), false);
+    assert.equal(lotsOfBlank({ width: 100, height: 60 }, { width: 100, height: 100 }), true);
+});
+
+test('cropping an SVG leaves the artwork the same size in the same place', () => {
+    const app = Object.create(CADApp.prototype);
+    const box = (x, y, w, h) => ({ rule: 'nonzero', rings: [[x, y, x + w, y, x + w, y + h, x, y + h, x, y]] });
+    const obj = { type: 'vector', x: 10, y: 20, width: 400, height: 200, natW: 200, natH: 100, rotation: 30,
+        ops: [{ op: 'off' }, { op: 'fill', power: 30, speed: 900 }],
+        layers: [{ kind: 'fill', color: '#ffffff', shapes: [box(0, 0, 200, 100)] }, { kind: 'fill', color: '#000000', shapes: [box(50, 40, 30, 20)] }] };
+    const cut = app.croppedVector(obj);
+    assert.deepEqual([cut.width, cut.height, cut.natW, cut.natH], [60, 40, 30, 20]);
+    assert.equal(cut.layers.length, 1);
+    assert.deepEqual([...cut.ops], [obj.ops[1]]);
+    const was = app.toWorld(obj, 10 + 50 * 2, 20 + 40 * 2), now = app.toWorld(cut, cut.x, cut.y);
+    assert.ok(Math.hypot(was.x - now.x, was.y - now.y) < 1e-6);
+    assert.equal(app.croppedVector(cut), null);
+    // A white page the user chose to burn is artwork.
+    assert.equal(app.croppedVector({ ...obj, ops: [{ op: 'fill', power: 10, speed: 900 }, obj.ops[1]] }), null);
 });
