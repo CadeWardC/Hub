@@ -108,8 +108,8 @@ test('shade sections burn each grey at its own power and leave 0% sections alone
         assert.deepEqual([...seen].sort(), [...new Set(want)].sort());
     }
     const time = o => app.generateImageMoves(o, undefined, true);
-    const half = { ...obj, shades: obj.shades.map(s => ({ ...s, speed: s.speed && s.speed / 2 })) };
-    assert.ok(Math.abs(await time(half) - 2 * await time(obj)) < 1e-9);
+    const slower = k => ({ ...obj, shades: obj.shades.map(s => ({ ...s, speed: s.speed && s.speed / k })) });
+    assert.ok(Math.abs(await time(slower(4)) - 2 * await time(slower(2))) < 1e-9);
 });
 
 test('blank image rows produce no travel and each pass positions at its first active row', async () => {
@@ -210,8 +210,9 @@ test('image estimate matches exported feed distance with margins, rotation, pass
         }
         const estimate = await app.estimateImageSeconds(obj);
         assert.ok(Math.abs(estimate - distance / obj.speed * 60) < 0.002);
-        obj.speed *= 2;
-        assert.ok(Math.abs(await app.estimateImageSeconds(obj) - estimate / 2) < 1e-9);
+        // Slower than this the run-up stays 1 mm, so only the pace changes.
+        obj.speed /= 2;
+        assert.ok(Math.abs(await app.estimateImageSeconds(obj) - estimate * 2) < 1e-9);
     }
     try {
         blankRows = new Set([0, 1, 2, 3, 4, 5, 6]);
@@ -252,4 +253,18 @@ test('session download is a standalone file for the selected image with power cl
     assert.match(saved.content, /M5\nM9\nG0 X0 Y0$/);
     assert.equal(button.disabled, false);
     assert.match(status.textContent, /downloaded/);
+});
+
+test('fast pictures get a longer laser-off run-up, still inside the bed', async () => {
+    const app = Object.create(CADApp.prototype);
+    app.bed = { x: 100, y: 100 };
+    const reach = async (x, speed) => {
+        const obj = { type: 'image', x, y: 15, width: 0.4, height: 0.7, power: 50, speed, passes: 1, engraveMode: 'grayscale', href: 'fixture' };
+        const xs = (await app.generateImageMoves(obj)).map(l => /X(-?[\d.]+)/.exec(l)).filter(Boolean).map(m => Number(m[1]));
+        return [Math.min(...xs), Math.max(...xs)];
+    };
+    const slow = await reach(50, 1500), fast = await reach(50, 4500);
+    assert.ok(slow[0] >= 49 && slow[1] <= 51.4);
+    assert.ok(fast[0] < 44.6 && fast[0] > 44.3 && fast[1] > 55.7);
+    assert.equal((await reach(2, 4500))[0], 0);
 });

@@ -178,3 +178,15 @@ test('text in a font this device lacks blocks the export until another is picked
     await app.exportGC();
     assert.equal(files.length, 1);
 });
+
+test('a test row is swept at one speed, with a run-up and only its squares burned', () => {
+    const app = Object.create(CADApp.prototype);
+    app.bed = { x: 200, y: 200 };
+    const t = { from: 10, to: 30, steps: 3, slow: 6000, fast: 6000, rows: 1, passes: 1, patch: 8 };
+    const lines = app.shadeRowMoves({ type: 'shadetest', x: 20, y: 60, width: 38, height: 14, rotation: 0, test: t });
+    const first = lines.slice(lines.findIndex(l => l.startsWith('G0')), lines.findIndex(l => l.startsWith('G0')) + 8);
+    assert.deepEqual([...first.map(l => l.replace(/ Y\S+/, '').replace(' F6000', ''))],
+        ['G0 X21 S0', 'G1 X31 S0', 'G1 X39 S100', 'G1 X40 S0', 'G1 X48 S200', 'G1 X49 S0', 'G1 X57 S300', 'G1 X67 S0']);
+    assert.ok(lines.filter(l => l.startsWith('G1')).every(l => l.endsWith('F6000')));
+    assert.equal(lines.filter(l => l.startsWith('G0')).length, 80);
+});

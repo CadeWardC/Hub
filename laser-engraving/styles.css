@@ -1363,3 +1363,32 @@ button:focus-visible, summary:focus-visible, select:focus-visible {
 .shade-row input.needs::placeholder { color: #fbbf24; opacity: 0.9; }
 
 .preset-pick.needs { border-color: #fbbf24; }
+
+/* Wood colours, thickness and cutting through */
+.step-links { display: flex; gap: 0.9rem; }
+.wood-bar { margin-bottom: 0.75rem; }
+.prop-mode-btn.through.active, .prop-mode-btn[data-set-mode="through"].active { color: #ff6b6b; border-color: #ff2d2d; }
+.prop-mode-toggle.two-rows { display: grid; grid-template-columns: 1fr 1fr; }
+button.shade-swatch { padding: 0; cursor: pointer; }
+.shade-row em { font-size: 0.72rem; color: #fbbf24; }
+.color-note { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin: 0.6rem 0; font-size: 0.82rem; color: #a1a1aa; }
+.color-note .link-btn { margin-left: auto; }
+.color-chip { flex: none; width: 20px; height: 20px; border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 5px; }
+.color-chip.empty { border-style: dashed; }
+.color-chip.big { width: 52px; height: 52px; border-radius: 8px; }
+.cut-tip { margin: 0.6rem 0; padding: 0.7rem; border: 1px solid rgba(255, 45, 45, 0.45); border-radius: 8px; font-size: 0.85rem; color: #e4e4e7; }
+.cut-tip p { margin: 0 0 0.4rem; }
+.colors-modal { width: 560px; }
+.color-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 0.6rem; margin-bottom: 0.9rem; }
+.color-tile { display: flex; flex-direction: column; align-items: flex-start; gap: 0.25rem; font-size: 0.75rem; color: #d4d4d8; font-variant-numeric: tabular-nums; }
+.color-face { width: 100%; height: 44px; padding: 0; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 8px; }
+.color-face:not(:disabled) { cursor: pointer; }
+.color-face:not(:disabled):hover, .color-face:focus-visible { outline: 2px solid #fafafa; outline-offset: 1px; }
+.color-field { display: flex; align-items: center; justify-content: space-between; margin: 0.5rem 0 0.8rem; font-size: 0.85rem; color: #d4d4d8; }
+.color-field input { width: 64px; height: 34px; padding: 2px; background: #0a0a0f; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 8px; cursor: pointer; }
+.estimate-row { display: flex; gap: 0.8rem; align-items: center; margin-bottom: 0.6rem; font-size: 0.88rem; color: #fafafa; }
+.estimate-row .panel-hint { margin: 0.25rem 0 0; }
+.photo-frame { position: relative; margin: 0.6rem 0; }
+.photo-frame canvas { display: block; width: 100%; height: auto; border-radius: 8px; }
+.photo-frame svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+.calc-note { color: #4ade80; }

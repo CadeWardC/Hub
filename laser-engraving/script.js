@@ -94,6 +94,33 @@
     const BOARD_KEY = 'laserEngraving_board';
     const V = window.LaserVector;
     const S = window.LaserSettings;
+    const C = window.LaserColors;
+    const WOOD_KEY = 'laserEngraving_wood';
+    const LAST_TEST_KEY = 'laserEngraving_lastTest';
+    const THROUGH = '#ff2d2d';   // cut all the way through, and nothing else
+
+    // Red is kept for cutting through: other red artwork is drawn brown.
+    const notRed = c => /^#(b|c|d|e|f)[0-9a-f][0-4][0-9a-f][0-4][0-9a-f]$/i.test(c) ? '#7a4a22' : c === '#ffffff' ? '#999999' : c;
+
+    // Laser-off mm beside a burned line, enough to be at full speed when it starts
+    // (at 500 mm/s2, a modest machine): 1 mm up to about 1900 mm/min, 10 at most.
+    const runUpLength = speed => Math.max(1, Math.min(10, (speed / 60) ** 2 / 1000));
+
+    function loadWood() {
+        const out = { list: [], current: 0, mm: null, watts: null };
+        try {
+            const raw = JSON.parse(localStorage.getItem(WOOD_KEY)) || {};
+            out.list = (Array.isArray(raw.list) ? raw.list : []).map(C.cleanWood).filter(Boolean);
+            out.current = out.list[raw.current] ? raw.current : 0;
+            out.starter = raw.starter === true;
+            for (const k of ['mm', 'watts']) if (raw[k] > 0) out[k] = Number(raw[k]);
+        } catch (_e) {}
+        // The burned test this site comes with is added once, so deleting it sticks.
+        const starter = !out.starter && C && C.cleanWood(window.LaserStarterWood);
+        if (starter && !out.list.some(w => w.name === starter.name)) out.list.push(starter);
+        out.starter = true;
+        return out;
+    }
     const ROT_HANDLE_GAP = 24;   // screen px between the top edge and the rotate grip
     const ROT_SNAP_DEG = 15;     // Shift-drag rotation increment
 
@@ -363,6 +390,9 @@
             this.keys = { space: false };
             this.listeners = [];
             this.presets = this.loadPresets();
+            this.wood = loadWood();      // { list, current, mm, watts }
+            this.colorTarget = null;
+            this.testPhoto = null;
             this.userFonts = {};         // name -> font file (base64)
             this.deviceFonts = [];       // every installed font, once the user allowed it
             this.lastFont = '';
@@ -380,6 +410,7 @@
 
             this.cacheDOM();
             this.initEvents();
+            this.initColors();
             this.renderPresets();
             this.updatePropertiesPanel();
             this.fitToView();
@@ -414,6 +445,7 @@
                 stepNumbers: document.getElementById('step-numbers'),
                 canvasHint: document.getElementById('canvas-hint'),
                 presetModal: document.getElementById('preset-modal'),
+                colorsModal: document.getElementById('colors-modal'),
                 objModal: document.getElementById('obj-modal'),
                 objModalName: document.getElementById('obj-modal-name'),
                 objModalType: document.getElementById('obj-modal-type'),
@@ -1644,6 +1676,7 @@
                 el.disabled = !!(picked && picked.shades && picked.shades[el.dataset.shade] && picked.shades[el.dataset.shade].power === 0);
             });
             this.dom.panelBody.querySelectorAll('[data-required]').forEach(el => el.classList.toggle('needs', this.isEmptyNumber(el)));
+            this.updateColorNotes();
             this.dom.exportBtn.classList.toggle('blocked', needs.length > 0);
             this.dom.exportBtn.disabled = !needs.length && !ready.length && !test;
             this.dom.exportBtn.textContent = test ? 'Export shade test' : needs.length ? 'Set the missing numbers'
@@ -1732,7 +1765,8 @@
         vectorNumbersHTML(obj) {
             return obj.layers.map((L, i) => {
                 const op = obj.ops[i];
-                const choices = L.kind === 'fill' ? [['fill', 'Fill in'], ['line', 'Outline'], ['off', "Don't burn"]] : [['line', 'Trace line'], ['off', "Don't burn"]];
+                const choices = L.kind === 'fill' ? [['fill', 'Fill in'], ['line', 'Line only'], ['through', 'Cut through'], ['off', "Don't burn"]] : [['line', 'Line only'], ['through', 'Cut through'], ['off', "Don't burn"]];
+                const through = S.isThrough(obj, i), current = through ? 'through' : op.op;
                 const same = obj.ops.filter(o => o.op === op.op).length > 1;
                 return `
                 <div class="vec-layer${op.op === 'off' ? ' off' : ''}">
@@ -1740,10 +1774,12 @@
                         <span class="vec-swatch" style="background:${L.color}"></span>
                         <strong>${escapeHtml(colorName(L.color))} ${L.kind === 'fill' ? 'shapes' : 'lines'}</strong>
                     </div>
-                    <div class="prop-mode-toggle">${choices.map(([v, t]) =>
-                        `<button class="prop-mode-btn${op.op === v ? ' active' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
+                    <div class="prop-mode-toggle${choices.length > 3 ? ' two-rows' : ''}">${choices.map(([v, t]) =>
+                        `<button class="prop-mode-btn${current === v ? ' active' : ''}${v === 'through' ? ' through' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
                     ${op.op === 'off' ? '' : `
                     ${this.numbersHTML(op, i)}
+                    ${op.op === 'fill' ? this.colorNoteHTML(i) : ''}
+                    ${through ? this.cutSuggestionHTML(i) : ''}
                     ${this.presetSelectHTML([op.op === 'fill' ? 'engrave' : 'cut'], op.presetName, `data-vl="${i}" data-vk="preset"`)}
                     <div class="card-links">
                         ${same ? `<button class="link-btn" data-card-act="copy" data-vl="${i}">Use for all ${op.op === 'fill' ? 'filled' : 'line'} colours</button>` : ''}
@@ -1757,7 +1793,8 @@
             if (!S.usesSections(obj)) {
                 return `<p class="panel-hint">${obj.engraveMode === 'grayscale'
                     ? 'Power follows the picture: black burns at your full power, lighter greys at less, white not at all.'
-                    : 'One power. Closer or wider dots make the greys.'}</p>`;
+                    : 'One power. Closer or wider dots make the greys.'}</p>
+                    <button class="btn-quiet" data-card-act="calc-fast">Calculate fast, good-looking settings</button>`;
             }
             const n = obj.shades.length;
             return `
@@ -1768,12 +1805,16 @@
                     <div class="shade-row shade-head"><span></span><span></span><span>Power (%)</span><span>mm/min</span></div>
                     ${obj.shades.map((s, i) => `
                     <div class="shade-row">
-                        <span class="shade-swatch" style="background:rgb(${Array(3).fill(Math.round(i / (n - 1) * 255)).join()})"></span>
-                        <span>${i === 0 ? 'Darkest' : i === n - 1 ? 'Lightest' : `Shade ${i + 1}`}</span>
+                        <button class="shade-swatch" data-card-act="pick-color" data-vl="${i}" data-color-chip="${i}" data-grey="rgb(${Array(3).fill(Math.round(i / (n - 1) * 255)).join()})" title="Pick a wood colour" aria-label="Pick a wood colour for section ${i + 1}"></button>
+                        <span>${i === 0 ? 'Darkest' : i === n - 1 ? 'Lightest' : `Shade ${i + 1}`} <em data-color-note="${i}"></em></span>
                         ${[['power', 'max="100"', 'Power (%)'], ['speed', '', 'Speed (mm/min)']].map(([key, max, label]) => `
                         <input type="number" inputmode="decimal" min="0" ${max} step="any" data-required data-shade="${i}" data-shade-key="${key}" placeholder="Set" value="${s[key] == null ? '' : fmt(s[key])}" aria-label="${label} for section ${i + 1}">`).join('')}
                     </div>`).join('')}
                 </div>
+                <p class="panel-hint">Click a square to pick a colour from your wood. “est.” means the colour is estimated.</p>
+                <button class="btn-quiet" data-card-act="calc-fast">Calculate fast, good-looking settings</button>
+                <button class="btn-quiet" data-card-act="calc-best">Calculate most contrast</button>
+                ${this.calcNote && this.calcNote.shades === obj.shades ? `<p class="panel-hint calc-note" role="status">${escapeHtml(this.calcNote.text)}</p>` : ''}
                 ${n > 2 ? '<button class="btn-quiet" data-card-act="even">Space the middle ones evenly</button>' : ''}`;
         }
 
@@ -1834,11 +1875,15 @@
         }
 
         shadeTestToSVG(o, rt) {
-            const parts = this.shadeTestLayout(o);
+            const parts = this.shadeTestLayout(o), wood = this.currentWood();
+            const ink = p => {
+                const hit = this.woodColor(p);
+                return hit ? `fill="${hit.color}"` : `fill="#2b1a0e" fill-opacity="${fmt(dose(p) / most)}"`;
+            };
             const dose = p => p.power / p.speed, most = Math.max(...parts.filter(p => p.type === 'rect').map(dose));
             return `<g class="cad-object"${rt} data-id="${o.id}">
-                <rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="#efe2c8"/>${parts.map(p => p.type === 'rect'
-                    ? `<rect x="${fmt(p.x)}" y="${fmt(p.y)}" width="${fmt(p.width)}" height="${fmt(p.height)}" fill="#2b1a0e" fill-opacity="${fmt(dose(p) / most)}"/>`
+                <rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="${wood && wood.swatches.length ? wood.base : '#efe2c8'}"/>${parts.map(p => p.type === 'rect'
+                    ? `<rect x="${fmt(p.x)}" y="${fmt(p.y)}" width="${fmt(p.width)}" height="${fmt(p.height)}" ${ink(p)}/>`
                     : `<text x="${fmt(p.x)}" y="${fmt(p.y + p.fontSize)}" font-family="sans-serif" font-size="${fmt(p.fontSize)}" fill="#2b1a0e">${escapeHtml(p.text)}</text>`).join('')}</g>`;
         }
 
@@ -1903,6 +1948,8 @@
                 return;
             }
             await this.saveGC(await app.jobGcode([test]), 'shade-test.gc');
+            // So that a photo of it can be read later, without the project.
+            try { localStorage.setItem(LAST_TEST_KEY, JSON.stringify(obj.test)); } catch (_e) {}
         }
 
         onShadeInput(obj, el) {
@@ -1948,9 +1995,12 @@
                     <div class="prop-row"><label for="prop-text">Text</label><input type="text" id="prop-text" value="${escapeHtml(obj.text || '')}"></div>
                     ${this.fontSelectHTML(obj)}
                     ${field('prop-fontsize', 'Letter size (mm)', obj.fontSize || 10)}` : ''}
-                    ${shape ? toggle('set-mode', obj.mode, [['cut', 'Outline'], ['engrave', 'Fill in']]) : ''}
+                    ${shape || obj.type === 'polyline' ? toggle('set-mode', S.isThrough(obj) ? 'through' : obj.type === 'polyline' ? 'cut' : obj.mode,
+                        [['through', 'Cut through'], ['cut', 'Line only'], ...(shape ? [['engrave', 'Fill in']] : [])]) : ''}
                     ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Smooth'], ['sections', 'Sections']]) + this.pictureStyleHTML(obj) : ''}
                     ${this.numbersHTML(obj, null, cut)}
+                    ${!cut && S.fillNumbers(obj) ? this.colorNoteHTML(0) : ''}
+                    ${S.isThrough(obj) ? this.cutSuggestionHTML(0) : ''}
                     ${cut ? '' : this.presetSelectHTML(obj.type === 'image' ? ['engrave'] : shape ? [obj.mode === 'engrave' ? 'engrave' : 'cut'] : ['cut', 'engrave'], obj.presetName, 'id="prop-preset"')}
                     <div class="card-links">
                         ${cut ? '' : '<button class="link-btn" data-card-act="save-preset">Save as preset</button>'}
@@ -2131,8 +2181,10 @@
             const vopBtn = e.target.closest ? e.target.closest('[data-vop]') : null;
             if (vopBtn) {
                 const obj = this.objects.find(o => o.id === this.selectedId), i = Number(vopBtn.dataset.vl);
-                if (obj && obj.type === 'vector' && obj.ops[i].op !== vopBtn.dataset.vop) {
-                    this.setVectorOps(obj, obj.ops.map((op, k) => k === i ? S.switchOp(op, vopBtn.dataset.vop) : op));
+                const vop = vopBtn.dataset.vop, next = vop === 'through' ? 'line' : vop;
+                if (obj && obj.type === 'vector' && (obj.ops[i].op !== next || S.isThrough(obj, i) !== (vop === 'through'))) {
+                    this.setVectorOps(obj, obj.ops.map((op, k) => k !== i ? op
+                        : { ...(op.op === next ? op : S.switchOp(op, next)), ...(next === 'line' ? { through: vop === 'through' } : {}) }));
                 }
                 return;
             }
@@ -2142,6 +2194,9 @@
                 if (!obj) return;
                 if (act === 'duplicate') { this.duplicateLayer(obj.id); return; }
                 if (act === 'export-test') { this.exportShadeTest(obj); return; }
+                if (act === 'pick-color') { this.openColors({ id: obj.id, i }); return; }
+                if (act === 'calc-fast' || act === 'calc-best') { this.matchWood(obj, act === 'calc-fast'); return; }
+                if (act === 'use-cut') { this.useCutSuggestion(obj, i); return; }
                 if (act === 'add-font') { document.getElementById('font-input').click(); return; }
                 if (act === 'device-fonts') { this.showDeviceFonts(); return; }
                 if (act === 'crop') { this.cropBlank(obj, e.target); return; }
@@ -2220,8 +2275,14 @@
                     this.updatePropertiesPanel();
                     this.renderObjects();
                 }
-                const newMode = e.target.dataset.setMode;
-                if (newMode && obj.type !== 'image' && newMode !== obj.mode) {
+                const picked = e.target.dataset.setMode, newMode = picked === 'through' ? 'cut' : picked;
+                if (newMode === 'cut' && S.isThrough({ ...obj, mode: 'cut' }) !== (picked === 'through')) {
+                    this.pushUndo({ type: 'property', objId: obj.id, prop: 'through', oldVal: obj.through, newVal: picked === 'through' });
+                    obj.through = picked === 'through';
+                    this.updatePropertiesPanel();
+                    this.renderObjects();
+                }
+                if (newMode && obj.type !== 'image' && obj.type !== 'polyline' && newMode !== obj.mode) {
                     // Outline and fill need different numbers: start them empty.
                     this.changeNumbers(obj, { mode: newMode, power: null, speed: null, passes: 1, presetName: '' });
                     this.updatePropertiesPanel();
@@ -2512,6 +2573,8 @@
                 nextId: this.nextId,
                 // Every number in this file was set by the user (see S.clearOldGuesses).
                 numbersSet: true,
+                ...(this.currentWood() ? { wood: this.currentWood() } : {}),
+                ...(this.wood.mm ? { woodMm: this.wood.mm } : {}),
                 // Added font files travel with the project.
                 fonts: Object.fromEntries(Object.entries(this.userFonts).filter(([n]) => this.objects.some(o => o.font === n))),
                 objects: this.objects.map(o => this.snapshotObject(o))
@@ -2704,6 +2767,7 @@
                 this.fitToView();
             }
 
+            this.openProjectWood(data);
             this.setTool('select');
             this.selectObject(null);
             this.render();
@@ -2926,12 +2990,12 @@
             if (obj.type === 'vector') return this.generateVectorMoves(obj);
             if (obj.type === 'shadetest') {
                 const lines = [];
-                for (const part of this.shadeTestParts(obj)) {
+                for (const part of this.shadeTestParts(obj).filter(p => p.type === 'text')) {
                     // Text ends with M5: switch the laser mode back on, at zero power.
-                    lines.push(`; ${part.type === 'text' ? `Label ${part.text}` : `${fmt(part.power)}% ${fmt(part.speed)} mm/min`}`, 'M3 S0');
+                    lines.push(`; Label ${part.text}`, 'M3 S0');
                     for (const line of await this.generateObjectMoves(part)) lines.push(line);
                 }
-                return lines;
+                return lines.concat(this.shadeRowMoves(obj));
             }
             return [];
         }
@@ -2992,7 +3056,7 @@
 
             for (let pass = 0; pass < passes; pass++) {
                 if (pass > 0) {
-                    lines.push(emit('G0', startX, startLY, ''));
+                    lines.push(emit('G0', startX, startLY, ' S0'));
                     currentX = startX;
                     currentY = startLY;
                 }
@@ -3026,7 +3090,7 @@
                     
                     // Move to start of the row
                     if (Math.abs(currentX - startX) > 0.01 || Math.abs(currentY - lyRow) > 0.01) {
-                        lines.push(emit('G0', startX, lyRow, ''));
+                        lines.push(emit('G0', startX, lyRow, ' S0'));
                         currentX = startX;
                         currentY = lyRow;
                     }
@@ -3103,7 +3167,7 @@
                         const b = this.mp(obj, lx2, ly);
                         const from = row % 2 === 0 ? a : b;
                         const to = row % 2 === 0 ? b : a;
-                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)}`);
+                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)} S0`);
                         lines.push(`G1 X${fmt(to.x)} Y${fmt(to.y)} S${pwrOn} F${f}`);
                     }
                 }
@@ -3153,7 +3217,7 @@
                         const b = this.mp(obj, cx + halfWidth, cy + localY);
                         const from = row % 2 === 0 ? a : b;
                         const to = row % 2 === 0 ? b : a;
-                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)}`);
+                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)} S0`);
                         lines.push(`G1 X${fmt(to.x)} Y${fmt(to.y)} S${pwrOn} F${f}`);
                     }
                 }
@@ -3164,6 +3228,46 @@
         // Dots are burned from the dithered copy, everything else from the greys.
         imageSource(o) {
             return o.engraveMode === 'grayscale' || o.engraveMode === 'sections' ? (o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
+        }
+
+        // x moved up to length mm along direction, but never off the bed.
+        runUp(obj, x, y, direction, length) {
+            const p = this.mp(obj, x, y), q = this.mp(obj, x + direction, y);
+            for (const [axis, max] of [['x', this.bed.x], ['y', this.bed.y]]) {
+                const delta = q[axis] - p[axis];
+                if (delta > 1e-8) length = Math.min(length, (max - p[axis]) / delta);
+                else if (delta < -1e-8) length = Math.min(length, -p[axis] / delta);
+            }
+            return x + direction * Math.max(0, length);
+        }
+
+        // Every row of a test is swept in one go: the power changes from square to
+        // square but the speed never does, so each square really is burned at the
+        // speed on its label.
+        shadeRowMoves(obj) {
+            const t = obj.test, grid = S.testGrid(t), lines = [], pitch = t.patch + 1;
+            const at = (cmd, x, y, rest) => {
+                const p = this.mp(obj, x, y);
+                return `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${rest}`;
+            };
+            grid.speeds.forEach((speed, r) => {
+                const F = ` F${fmt(speed)}`, lead = runUpLength(speed);
+                lines.push(`; ${fmt(grid.powers[0])}-${fmt(grid.powers[grid.powers.length - 1])}% at ${fmt(speed)} mm/min`, 'M3 S0');
+                for (let pass = 0; pass < (t.passes || 1); pass++) {
+                    for (let k = 0; k < Math.round(t.patch / 0.1); k++) {
+                        const y = obj.y + 5 + r * pitch + k * 0.1, dir = k % 2 ? -1 : 1;
+                        const spans = grid.powers.map((p, c) => [obj.x + 11 + c * pitch, obj.x + 11 + c * pitch + t.patch, Math.round(p * 10)]);
+                        if (dir < 0) spans.reverse().forEach(s => s.splice(0, 2, s[1], s[0]));
+                        lines.push(at('G0', this.runUp(obj, spans[0][0], y, -dir, lead), y, ' S0'));
+                        for (const [a, b, power] of spans) {
+                            lines.push(at('G1', a, y, ` S0${F}`), at('G1', b, y, ` S${power}${F}`));
+                        }
+                        lines.push(at('G1', this.runUp(obj, spans[spans.length - 1][1], y, dir, lead), y, ` S0${F}`));
+                    }
+                }
+            });
+            lines.push('M5');
+            return lines;
         }
 
         generateImageMoves(obj, range, estimateOnly = false) {
@@ -3208,17 +3312,8 @@
 
                     const startLX = firstRow % 2 === 0 ? obj.x : obj.x + obj.width;
                     const startLY = obj.y + firstRow * step;
-                    // Clip the 1 mm laser-off run-up/run-out to the configured bed.
-                    const paddedX = (x, y, direction) => {
-                        const p = this.mp(obj, x, y), q = this.mp(obj, x + direction, y);
-                        let length = 1;
-                        for (const [axis, max] of [['x', this.bed.x], ['y', this.bed.y]]) {
-                            const delta = q[axis] - p[axis];
-                            if (delta > 1e-8) length = Math.min(length, (max - p[axis]) / delta);
-                            else if (delta < -1e-8) length = Math.min(length, -p[axis] / delta);
-                        }
-                        return x + direction * Math.max(0, length);
-                    };
+                    // Clip the laser-off run-up/run-out to the configured bed.
+                    const paddedX = (x, y, direction, speed) => this.runUp(obj, x, y, direction, runUpLength(speed));
 
                     lines.push('G90'); // Absolute mode
                     // Each session starts independently, at the original row position.
@@ -3309,13 +3404,13 @@
                             if (groups[groups.length - 1].power === 0) groups.pop();
 
                             const direction = isEven ? 1 : -1;
-                            const leadX = paddedX(rowStartX, lyRow, -direction);
+                            const leadX = paddedX(rowStartX, lyRow, -direction, groups[0].speed);
                             if (estimateOnly) {
                                 const endX = rowStartX + direction * groups.reduce((sum, g) => sum + g.count * step, 0);
                                 // Run-up and run-out go at the speed of the burn beside them.
                                 scanMinutes += Math.abs(rowStartX - leadX) / groups[0].speed
                                     + groups.reduce((sum, g) => sum + g.count * step / g.speed, 0)
-                                    + Math.abs(paddedX(endX, lyRow, direction) - endX) / groups[groups.length - 1].speed;
+                                    + Math.abs(paddedX(endX, lyRow, direction, groups[groups.length - 1].speed) - endX) / groups[groups.length - 1].speed;
                                 continue;
                             }
                             if (!Number.isFinite(currentX) || Math.abs(currentX - leadX) > 1e-8 || Math.abs(currentY - lyRow) > 1e-8) {
@@ -3338,7 +3433,7 @@
                                     lines.push(emit('G1', accumX, lyRow, ` S${g.power}`));
                                 }
                             }
-                            const trailX = paddedX(accumX, lyRow, direction);
+                            const trailX = paddedX(accumX, lyRow, direction, groups[groups.length - 1].speed);
                             lines.push(emit('G1', trailX, lyRow, ' S0'));
                             currentX = trailX;
                             currentY = lyRow;
@@ -3369,7 +3464,11 @@
 
         // Feed time in seconds; image pixels are measured asynchronously below.
         estimateObjectSeconds(obj) {
-            if (obj.type === 'shadetest') return this.shadeTestParts(obj).reduce((sum, p) => sum + this.estimateObjectSeconds(p), 0);
+            if (obj.type === 'shadetest') {
+                const t = obj.test, gaps = S.testGrid(t).speeds.reduce((sum, v) =>
+                    sum + (t.steps - 1 + 2 * runUpLength(v)) * t.patch * 10 / v * 60 * t.passes, 0);
+                return this.shadeTestParts(obj).reduce((sum, p) => sum + this.estimateObjectSeconds(p), gaps);
+            }
             if (!Number.isFinite(obj.speed) || obj.speed <= 0 ||
                 !Number.isFinite(obj.power) || obj.power <= 0) return null;
             const w = Math.abs(obj.width || 0), h = Math.abs(obj.height || 0);
@@ -3494,15 +3593,24 @@
                 const mask = restoreAlpha ? `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" ${bounds} style="mask-type:alpha"><image ${bounds} href="${o.grayscaleHref}"/></mask></defs>` : '';
                 // Discrete filter steps match shadeIndex(); unburned sections show white.
                 const cut = S.usesSections(o);
-                const greys = cut ? o.shades.map((s, i) => s.power === 0 ? 1 : fmt(i / (o.shades.length - 1))).join(' ') : '';
-                const filter = cut ? `<defs><filter id="shades-${o.id}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${['R', 'G', 'B'].map(c => `<feFunc${c} type="discrete" tableValues="${greys}"/>`).join('')}</feComponentTransfer></filter></defs>` : '';
+                // Sections show the wood's own colour as soon as it is known.
+                const colors = cut ? o.shades.map((s, i) => {
+                    const hit = this.woodColor({ ...s, passes: o.passes });
+                    if (hit) return [1, 3, 5].map(k => parseInt(hit.color.slice(k, k + 2), 16) / 255);
+                    return Array(3).fill(s.power === 0 ? 1 : i / (o.shades.length - 1));
+                }) : [];
+                const filter = cut ? `<defs><filter id="shades-${o.id}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${['R', 'G', 'B'].map((c, k) => `<feFunc${c} type="discrete" tableValues="${colors.map(v => v[k].toFixed(3)).join(' ')}"/>`).join('')}</feComponentTransfer></filter></defs>` : '';
                 return `${mask}${filter}<image class="cad-object" ${bounds} href="${imgHref}" style="filter:${cut ? `url(#shades-${o.id})` : 'grayscale(1)'}"${restoreAlpha ? ` mask="url(#${maskId})"` : ''}${rt} data-id="${o.id}"/>`;
             }
 
             const isSel = o.id === this.selectedId;
-            const stroke = isSel ? '#ffffff' : (o.stroke || '#ffffff');
-            const fill = 'none';
-            const sw = 1;
+            const through = S.isThrough(o);
+            const stroke = through ? THROUGH : isSel ? '#ffffff' : (o.stroke || '#ffffff');
+            const known = S.fillNumbers(o) ? this.woodColor(o) : null;
+            const fill = known && o.type !== 'text' ? known.color : 'none';
+            const sw = through ? 2 : 1;
+            // Burned letters are dark: show them on the wood they are burned in.
+            const plank = known && o.type === 'text' ? `<rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="${this.currentWood().base}"${rt}/>` : '';
             const dash = o.mode === 'engrave' ? `stroke-dasharray="${fmt(4 / this.scale)} ${fmt(4 / this.scale)}"` : '';
 
             if (o.type === 'rect') {
@@ -3518,10 +3626,10 @@
             if (o.type === 'text' && o.font) {
                 // Same letters, box and stretch as generateTextMoves().
                 const b = this.inkBox(o);
-                return `<g class="cad-object"${rt} data-id="${o.id}"><rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="transparent"/><text transform="translate(${o.x} ${o.y}) scale(${o.width / b.w} ${o.height / b.h})" x="${b.left}" y="${b.up}" style="font-family:'${escapeHtml(o.font)}',sans-serif;font-size:${b.px}px" fill="#ffffff" fill-opacity="0.85">${escapeHtml(o.text || '')}</text></g>`;
+                return `${plank}<g class="cad-object"${rt} data-id="${o.id}"><rect x="${fmt(o.x)}" y="${fmt(o.y)}" width="${fmt(o.width)}" height="${fmt(o.height)}" fill="transparent"/><text transform="translate(${o.x} ${o.y}) scale(${o.width / b.w} ${o.height / b.h})" x="${b.left}" y="${b.up}" style="font-family:'${escapeHtml(o.font)}',sans-serif;font-size:${b.px}px" fill="${known ? known.color : '#ffffff'}" fill-opacity="${known ? 1 : 0.85}">${escapeHtml(o.text || '')}</text></g>`;
             }
             if (o.type === 'text') {
-                return `<text class="cad-object" x="${fmt(o.x)}" y="${fmt(o.y + o.fontSize)}" font-family="sans-serif" font-size="${fmt(o.fontSize)}" fill="${o.mode === 'engrave' ? 'rgba(255,255,255,0.25)' : fill}" stroke="${stroke}" stroke-width="${fmt(sw / this.scale)}" ${dash}${rt} data-id="${o.id}">${escapeHtml(o.text || '')}</text>`;
+                return `${plank}<text class="cad-object" x="${fmt(o.x)}" y="${fmt(o.y + o.fontSize)}" font-family="sans-serif" font-size="${fmt(o.fontSize)}" fill="${known ? known.color : o.mode === 'engrave' ? 'rgba(255,255,255,0.25)' : fill}" stroke="${known ? 'none' : stroke}" stroke-width="${fmt(sw / this.scale)}" ${dash}${rt} data-id="${o.id}">${escapeHtml(o.text || '')}</text>`;
             }
             if (o.type === 'polyline') {
                 const pts = o.points;
@@ -3925,6 +4033,408 @@
         }
 
         // ---------- TEXT ----------
+
+        // ---------- WOOD: COLOURS AND THICKNESS ----------
+
+        currentWood() {
+            return this.wood.list[this.wood.current] || null;
+        }
+
+        saveWood() {
+            try { localStorage.setItem(WOOD_KEY, JSON.stringify(this.wood)); }
+            catch (_e) { alert('The wood colours could not be stored on this device. Save the project to keep them.'); }
+        }
+
+        // Colours or wood changed: every preview may look different now.
+        refreshWood() {
+            this.saveWood();
+            this.renderWoodBar();
+            this.updatePropertiesPanel();
+            this.renderObjects();
+        }
+
+        addWood(name) {
+            const wood = C.cleanWood({ name });
+            if (!wood) return null;
+            const i = this.wood.list.findIndex(w => w.name.toLowerCase() === wood.name.toLowerCase());
+            if (i < 0) this.wood.list.push(wood);
+            this.wood.current = i < 0 ? this.wood.list.length - 1 : i;
+            return this.currentWood();
+        }
+
+        renderWoodBar() {
+            const options = this.wood.list.map((w, i) => `<option value="${i}"${i === this.wood.current ? ' selected' : ''}>${escapeHtml(w.name)}</option>`).join('');
+            document.querySelectorAll('[data-wood-select]').forEach(el => {
+                el.innerHTML = `${this.wood.list.length ? '' : '<option value="">Not set</option>'}${options}<option value="new">Add a wood…</option>`;
+            });
+            const mm = document.getElementById('wood-mm'), watts = document.getElementById('laser-watts');
+            if (document.activeElement !== mm) mm.value = this.wood.mm || '';
+            if (document.activeElement !== watts) watts.value = this.wood.watts || '';
+        }
+
+        onWoodSelect(value) {
+            if (value === 'new') {
+                const name = prompt('Name of the wood, for example Basswood:');
+                if (name) this.addWood(name);
+            } else if (value !== '') this.wood.current = Number(value);
+            this.refreshWood();
+            if (!this.dom.colorsModal.classList.contains('hidden')) this.renderColors();
+        }
+
+        // Colour of filled areas burned with these numbers, or null when unknown.
+        // Swatches are burned with 0.1 mm between lines, like pictures.
+        woodColor(n) {
+            if (!C || (n.interval || 0.1) !== 0.1) return null;
+            return C.predict(this.currentWood(), n);
+        }
+
+        // Numbers behind a colour note: an item, SVG colour i, or picture section i.
+        colorSource(obj, i) {
+            if (S.usesSections(obj)) return obj.shades[i] && { ...obj.shades[i], passes: obj.passes };
+            if (obj.type === 'vector') return obj.ops[i] && obj.ops[i].op === 'fill' ? obj.ops[i] : null;
+            return S.fillNumbers(obj);
+        }
+
+        colorNoteHTML(i) {
+            return `<div class="color-note"><span class="color-chip" data-color-chip="${i}"></span><span data-color-note="${i}"></span>
+                <button class="link-btn" data-card-act="pick-color" data-vl="${i}">Pick a wood colour</button></div>`;
+        }
+
+        // Kept in step while the user types.
+        updateColorNotes() {
+            const obj = this.objects.find(o => o.id === this.selectedId), wood = this.currentWood();
+            if (!obj) return;
+            this.dom.panelBody.querySelectorAll('[data-color-chip]').forEach(chip => {
+                const n = this.colorSource(obj, Number(chip.dataset.colorChip));
+                const hit = n && this.woodColor(n);
+                const note = this.dom.panelBody.querySelector(`[data-color-note="${chip.dataset.colorChip}"]`);
+                if (chip.dataset.grey) chip.style.background = `linear-gradient(90deg, ${chip.dataset.grey} 50%, ${hit ? hit.color : chip.dataset.grey} 50%)`;
+                else {
+                    chip.style.background = hit ? hit.color : 'transparent';
+                    chip.classList.toggle('empty', !hit);
+                }
+                if (note) note.textContent = chip.dataset.grey ? (hit && hit.estimated ? 'est.' : '')
+                    : hit ? `${hit.estimated ? 'Estimated' : 'Measured'} on ${wood.name}` : 'Colour not known';
+            });
+        }
+
+        // ---------- COLOUR CATALOG ----------
+
+        // target: { id, i } when the user is choosing a colour for something.
+        openColors(target) {
+            this.colorTarget = target || null;
+            this.testPhoto = null;
+            this.dom.colorsModal.classList.remove('hidden');
+            this.renderColors();
+        }
+
+        closeColors() {
+            this.dom.colorsModal.classList.add('hidden');
+            this.colorTarget = null;
+            this.testPhoto = null;
+        }
+
+        colorTargetObject() {
+            return this.colorTarget && this.objects.find(o => o.id === this.colorTarget.id);
+        }
+
+        renderColors() {
+            this.renderWoodBar();
+            const wood = this.currentWood(), target = this.colorTargetObject();
+            document.getElementById('colors-title').textContent = target ? 'Pick a wood colour' : 'Wood colours';
+            document.getElementById('colors-tools').classList.toggle('hidden', !wood);
+            const list = document.getElementById('colors-list');
+            if (!wood) {
+                list.innerHTML = '<p class="panel-hint">Add the wood you burn on, then read its colours from a photo of a burned shade test.</p>';
+                return;
+            }
+            const order = wood.swatches.map((s, i) => ({ s, i, L: C.toLab(s.color)[0] })).sort((a, b) => b.L - a.L);
+            list.innerHTML = (order.length ? `
+                <p class="panel-hint">${target ? `Click a colour to use its numbers for “${escapeHtml(target.name)}”.` : 'Colours you burned, lightest first.'}</p>
+                <div class="color-grid">${order.map(({ s, i }) => `
+                    <div class="color-tile">
+                        <button class="color-face" data-swatch="${i}" style="background:${s.color}"${target ? '' : ' disabled'} aria-label="${fmt(s.power)}% at ${fmt(s.speed)} mm/min"></button>
+                        <span>${fmt(s.power)}% at ${fmt(s.speed)}${s.passes > 1 ? ` × ${s.passes}` : ''}</span>
+                        ${target ? '' : `<button class="link-btn danger" data-swatch-delete="${i}" aria-label="Delete ${fmt(s.power)}% at ${fmt(s.speed)}">Delete</button>`}
+                    </div>`).join('')}</div>`
+                : '<p class="panel-hint">No colours for this wood yet.</p>');
+            document.getElementById('color-base').value = wood.base;
+            document.getElementById('color-manage').classList.toggle('hidden', !!target);
+            this.renderEstimate();
+            this.renderPhoto();
+        }
+
+        renderEstimate() {
+            const wish = document.getElementById('color-wish').value, out = document.getElementById('color-estimate');
+            const hit = C.estimate(this.currentWood(), wish);
+            this.colorEstimate = hit;
+            out.innerHTML = !hit ? '<p class="panel-hint">Needs at least one burned colour to work from.</p>' : `
+                <div class="estimate-row">
+                    <span class="color-chip big" style="background:${hit.color}"></span>
+                    <div><strong>${hit.estimated ? 'Estimated' : 'Measured'}: ${fmt(hit.power)}% at ${fmt(hit.speed)} mm/min${hit.passes > 1 ? ` × ${hit.passes}` : ''}</strong>
+                    <p class="panel-hint">${hit.off > 8 ? 'This wood can’t reach that colour with the squares you burned. This is the closest.'
+                        : hit.estimated ? 'Worked out from the squares around it. Test it on scrap first.' : 'You burned a square with these numbers.'}</p></div>
+                </div>
+                ${this.colorTargetObject() ? '<button class="btn-quiet" id="color-use-estimate">Use these numbers</button>' : ''}`;
+        }
+
+        applyColor(n) {
+            const obj = this.colorTargetObject(), i = this.colorTarget && this.colorTarget.i;
+            if (!obj || !n) return;
+            const numbers = { power: n.power, speed: n.speed, passes: n.passes || 1, presetName: '' };
+            if (S.usesSections(obj)) {
+                // Passes belong to the whole picture.
+                if ((obj.passes || 1) !== numbers.passes) this.changeNumbers(obj, { passes: numbers.passes });
+                this.setShades(obj, obj.shades.map((s, k) => k === i ? { power: n.power, speed: n.speed } : s));
+            } else if (obj.type === 'vector') {
+                this.setVectorOps(obj, obj.ops.map((op, k) => k === i ? { ...op, ...numbers, interval: 0.1 } : op), true);
+            } else this.changeNumbers(obj, numbers);
+            this.closeColors();
+            this.updatePropertiesPanel();
+        }
+
+        // Works out every section from the burned colours: the fastest settings
+        // that still look good, or the most contrast whatever the time.
+        matchWood(obj, fast) {
+            const wood = this.currentWood(), n = S.usesSections(obj) ? obj.shades.length : 4;
+            const hit = C.matchSections(wood, n, fast);
+            if (!hit) {
+                alert('This needs the colours of your wood first. Burn a shade test, then read a photo of it under Wood colours.');
+                this.openColors();
+                return;
+            }
+            if ((obj.passes || 1) !== hit.passes) this.changeNumbers(obj, { passes: hit.passes });
+            if (!S.usesSections(obj)) {
+                this.pushUndo({ type: 'property', objId: obj.id, prop: 'engraveMode', oldVal: obj.engraveMode, newVal: 'sections' });
+                obj.engraveMode = 'sections';
+                if (!obj.shades) obj.shades = S.blankShades(4);
+            }
+            this.setShades(obj, hit.shades);
+            const guessed = hit.shades.filter(s => (this.woodColor({ ...s, passes: hit.passes }) || {}).estimated).length;
+            this.calcNote = { shades: hit.shades, text: `${fast ? 'Fastest good-looking' : 'Most contrast'} on ${wood.name}: ${fmt(hit.shades[0].speed)} mm/min. ${guessed
+                ? `${guessed} of ${n} sections estimated between your burned squares.` : 'All from squares you burned.'}${hit.clear ? '' : ' These sections are close in colour: fewer would look clearer.'} Test a small piece first.` };
+            this.updatePropertiesPanel();
+        }
+
+        addSwatchByHand() {
+            const read = id => parseFloat(document.getElementById(id).value);
+            const swatch = { color: document.getElementById('swatch-color').value, power: read('swatch-power'), speed: read('swatch-speed'), passes: read('swatch-passes') || 1 };
+            const clean = C.cleanWood({ name: 'x', swatches: [swatch] }).swatches;
+            const wood = this.currentWood();
+            if (!clean.length || !wood) { alert('Fill in a power from 0.1 to 100 and a speed.'); return; }
+            wood.swatches = C.mergeSwatches(wood.swatches, clean);
+            this.refreshWood();
+            this.renderColors();
+        }
+
+        // ---------- READING A PHOTO OF A TEST ----------
+
+        // The test in the photo: the one on the plate, else the last one exported.
+        photoTest() {
+            const on = this.objects.filter(o => o.type === 'shadetest');
+            const obj = on.find(o => o.id === this.selectedId) || on[on.length - 1];
+            if (obj) return { ...obj.test };
+            try {
+                const last = JSON.parse(localStorage.getItem(LAST_TEST_KEY));
+                if (S.testGrid(last)) return last;
+            } catch (_e) {}
+            return S.testDefaults(null);
+        }
+
+        loadTestPhoto(file) {
+            const url = URL.createObjectURL(file), img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(url);
+                const k = Math.min(1, 1800 / Math.max(img.naturalWidth, img.naturalHeight));
+                const canvas = document.getElementById('photo-canvas');
+                const w = canvas.width = Math.round(img.naturalWidth * k), h = canvas.height = Math.round(img.naturalHeight * k);
+                canvas.getContext('2d').drawImage(img, 0, 0, w, h);
+                this.testPhoto = {
+                    w, h, test: this.photoTest(), drag: -1,
+                    corners: [[0.2, 0.3], [0.8, 0.3], [0.8, 0.7], [0.2, 0.7]].map(([x, y]) => ({ x: x * w, y: y * h }))
+                };
+                this.renderPhoto();
+                document.getElementById('photo-area').scrollIntoView({ block: 'nearest' });
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                alert('This photo could not be opened. If it is a HEIC photo, turn it into a JPEG first.');
+            };
+            img.src = url;
+        }
+
+        renderPhoto() {
+            const p = this.testPhoto;
+            document.getElementById('photo-area').classList.toggle('hidden', !p);
+            if (!p) return;
+            const t = p.test;
+            document.getElementById('photo-fields').innerHTML = [['from', 'Lightest power (%)'], ['to', 'Darkest power (%)'], ['steps', 'Shades'],
+                ['rows', 'Speeds'], ['slow', 'Slowest (mm/min)'], ['fast', 'Fastest (mm/min)'], ['passes', 'Passes'], ['patch', 'Square size (mm)']].map(([key, label]) =>
+                `<label class="num-field"><span>${label}</span><input type="number" inputmode="decimal" min="0" step="any" data-photo-test="${key}" value="${t[key] == null ? '' : fmt(t[key])}"></label>`).join('');
+            this.drawPhotoGrid();
+        }
+
+        drawPhotoGrid() {
+            const { w, h, test, corners } = this.testPhoto, svg = document.getElementById('photo-overlay');
+            const grid = S.testGrid(test), at = C.projector(corners), r = w / 45;
+            const pt = (u, v) => { const q = at(u, v); return `${q.x.toFixed(1)},${q.y.toFixed(1)}`; };
+            svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+            svg.innerHTML = (grid ? C.gridCells(test.steps, test.rows, test.patch).map(c =>
+                `<polygon points="${pt(c.u, c.v)} ${pt(c.u + c.w, c.v)} ${pt(c.u + c.w, c.v + c.h)} ${pt(c.u, c.v + c.h)}" fill="none" stroke="#00e5ff" stroke-width="${w / 500}"/>`).join('') : '')
+                + corners.map((c, i) => `<circle cx="${c.x}" cy="${c.y}" r="${r}" fill="${i === 0 ? '#fbbf24' : '#ffffff'}" fill-opacity="0.35" stroke="${i === 0 ? '#fbbf24' : '#ffffff'}" stroke-width="${w / 250}"/>`).join('');
+            document.getElementById('photo-read').disabled = !grid;
+        }
+
+        photoPoint(e) {
+            const b = document.getElementById('photo-overlay').getBoundingClientRect(), p = this.testPhoto;
+            return {
+                x: Math.max(0, Math.min(p.w, (e.clientX - b.left) / b.width * p.w)),
+                y: Math.max(0, Math.min(p.h, (e.clientY - b.top) / b.height * p.h))
+            };
+        }
+
+        onPhotoField(el) {
+            const key = el.dataset.photoTest, t = this.testPhoto.test, v = parseFloat(el.value);
+            const limits = { steps: [2, 20], rows: [1, 8], passes: [1, 100], patch: [8, 30] }[key];
+            t[key] = !Number.isFinite(v) ? null : limits ? Math.max(limits[0], Math.min(limits[1], Math.round(v))) : v;
+            if (t[key] === null && limits) t[key] = limits[0];
+            this.drawPhotoGrid();
+        }
+
+        readPhoto() {
+            const p = this.testPhoto, wood = this.currentWood(), grid = S.testGrid(p.test);
+            if (!wood || !grid) return;
+            const pixels = document.getElementById('photo-canvas').getContext('2d').getImageData(0, 0, p.w, p.h);
+            const found = C.readTest(pixels, p.corners, grid, p.test.passes || 1, p.test.patch);
+            if (!found) { alert('The grid goes outside the photo. Put the four corners on the squares.'); return; }
+            wood.swatches = C.mergeSwatches(wood.swatches, found.swatches);
+            if (found.base) wood.base = found.base;
+            this.testPhoto = null;
+            this.refreshWood();
+            this.renderColors();
+            this.dom.colorsModal.querySelector('.obj-modal-body').scrollTop = 0;
+        }
+
+        initColors() {
+            const $ = id => document.getElementById(id), modal = this.dom.colorsModal;
+            this.on($('open-colors'), 'click', () => this.openColors());
+            this.on($('colors-close'), 'click', () => this.closeColors());
+            this.on(modal, 'mousedown', e => { if (e.target === modal) this.closeColors(); });
+            this.on(document, 'keydown', e => { if (e.key === 'Escape' && !modal.classList.contains('hidden')) this.closeColors(); });
+            document.querySelectorAll('[data-wood-select]').forEach(el => this.on(el, 'change', () => this.onWoodSelect(el.value)));
+            for (const [id, key] of [['wood-mm', 'mm'], ['laser-watts', 'watts']]) {
+                this.on($(id), 'input', () => {
+                    const v = parseFloat($(id).value);
+                    this.wood[key] = v > 0 ? v : null;
+                    this.saveWood();
+                    this.updatePropertiesPanel();
+                });
+            }
+            this.on(modal, 'click', e => {
+                const wood = this.currentWood(), d = e.target.dataset;
+                if (d.swatch) this.applyColor(wood.swatches[Number(d.swatch)]);
+                else if (d.swatchDelete) {
+                    wood.swatches = wood.swatches.filter((_, i) => i !== Number(d.swatchDelete));
+                    this.refreshWood();
+                    this.renderColors();
+                } else if (e.target.id === 'color-use-estimate') this.applyColor(this.colorEstimate);
+            });
+            this.on($('color-wish'), 'input', () => this.renderEstimate());
+            this.on($('color-base'), 'change', () => {
+                this.currentWood().base = $('color-base').value;
+                this.refreshWood();
+                this.renderEstimate();
+            });
+            this.on($('swatch-add'), 'click', () => this.addSwatchByHand());
+            this.on($('wood-rename'), 'click', () => {
+                const wood = this.currentWood(), clean = wood && C.cleanWood({ name: prompt('Name of the wood:', wood.name) });
+                if (!clean) return;
+                wood.name = clean.name;
+                this.refreshWood();
+                this.renderColors();
+            });
+            this.on($('wood-delete'), 'click', () => {
+                const wood = this.currentWood();
+                if (!wood || !confirm(`Delete ${wood.name} and its ${wood.swatches.length} colours from this device?`)) return;
+                this.wood.list.splice(this.wood.current, 1);
+                this.wood.current = 0;
+                this.refreshWood();
+                this.renderColors();
+            });
+            this.on($('photo-open'), 'click', () => $('photo-input').click());
+            this.on($('photo-input'), 'change', () => {
+                if ($('photo-input').files[0]) this.loadTestPhoto($('photo-input').files[0]);
+                $('photo-input').value = '';
+            });
+            this.on($('photo-fields'), 'input', e => { if (e.target.dataset.photoTest) this.onPhotoField(e.target); });
+            this.on($('photo-read'), 'click', () => this.readPhoto());
+            const overlay = $('photo-overlay');
+            this.on(overlay, 'pointerdown', e => {
+                const p = this.testPhoto, q = this.photoPoint(e);
+                const far = c => Math.hypot(c.x - q.x, c.y - q.y);
+                p.drag = p.corners.reduce((a, c, i) => far(c) < far(p.corners[a]) ? i : a, 0);
+                overlay.setPointerCapture(e.pointerId);
+                e.preventDefault();
+            });
+            this.on(overlay, 'pointermove', e => {
+                const p = this.testPhoto;
+                if (!p || p.drag < 0) return;
+                p.corners[p.drag] = this.photoPoint(e);
+                this.drawPhotoGrid();
+            });
+            for (const end of ['pointerup', 'pointercancel']) this.on(overlay, end, () => { if (this.testPhoto) this.testPhoto.drag = -1; });
+            this.renderWoodBar();
+        }
+
+        // ---------- CUTTING SUGGESTION ----------
+
+        // Only ever an offer: nothing is filled in until the user takes it.
+        cutSuggestion() {
+            if (!C) return null;
+            const wood = this.currentWood();
+            return C.suggestCut({ mm: this.wood.mm, wood: wood && wood.name, presets: this.presets.cut, watts: this.wood.watts });
+        }
+
+        cutSuggestionHTML(i) {
+            const cut = this.cutSuggestion();
+            if (!cut) {
+                return `<p class="panel-hint">${this.wood.mm > 0 ? 'For a cutting suggestion, add your laser’s watts under Your wood, or save a cut preset with its thickness in the name, like “Basswood 4mm”.'
+                    : 'Enter the thickness under Your wood for a cutting suggestion.'}</p>`;
+            }
+            const why = !cut.preset ? `A rough estimate for a ${fmt(cut.watts)} W diode laser in basswood or thin plywood. Harder wood needs more.`
+                : cut.exact ? `From your preset “${escapeHtml(cut.preset)}”.`
+                : `Estimated from your preset “${escapeHtml(cut.preset)}”${cut.otherWood ? ', which is for another wood' : ''}.`;
+            return `<div class="cut-tip"><p><strong>Suggested for ${fmt(this.wood.mm)} mm: ${fmt(cut.power)}% at ${fmt(cut.speed)} mm/min, ${cut.passes} pass${cut.passes === 1 ? '' : 'es'}</strong></p>
+                <p class="panel-hint">${why} Test on scrap first.</p>
+                <button class="btn-quiet" data-card-act="use-cut" data-vl="${i}">Use these numbers</button></div>`;
+        }
+
+        useCutSuggestion(obj, i) {
+            const cut = this.cutSuggestion();
+            if (!cut) return;
+            const numbers = { power: cut.power, speed: cut.speed, passes: cut.passes, presetName: '' };
+            if (obj.type === 'vector') this.setVectorOps(obj, obj.ops.map((op, k) => k === i ? { ...op, ...numbers } : op));
+            else {
+                this.changeNumbers(obj, numbers);
+                this.updatePropertiesPanel();
+            }
+        }
+
+        // Projects carry the wood they were made for.
+        openProjectWood(data) {
+            const wood = C && C.cleanWood(data.wood);
+            if (wood) {
+                const own = this.addWood(wood.name);
+                // On this device's own colours win over the file's.
+                if (!own.swatches.length) own.base = wood.base;
+                own.swatches = C.mergeSwatches(wood.swatches, own.swatches);
+            }
+            if (data.woodMm > 0) this.wood.mm = data.woodMm;
+            if (wood || data.woodMm > 0) {
+                this.saveWood();
+                this.renderWoodBar();
+            }
+        }
 
         // ---------- FONTS ----------
 
@@ -4398,16 +4908,17 @@
         }
 
         vectorToSVG(o, rt) {
-            const sx = o.width / o.natW, sy = o.height / o.natH;
+            const sx = o.width / o.natW, sy = o.height / o.natH, wood = this.currentWood();
             const isSel = o.id === this.selectedId;
-            let inner = `<rect x="0" y="0" width="${fmt(o.natW)}" height="${fmt(o.natH)}" fill="#efe2c8" fill-opacity="0.92" stroke="${isSel ? '#ffffff' : 'rgba(255,255,255,0.35)'}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
+            let inner = `<rect x="0" y="0" width="${fmt(o.natW)}" height="${fmt(o.natH)}" fill="${wood && wood.swatches.length ? wood.base : '#efe2c8'}" fill-opacity="0.92" stroke="${isSel ? '#ffffff' : 'rgba(255,255,255,0.35)'}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
             o.layers.forEach((L, i) => {
                 const op = (o.ops && o.ops[i]) || {};
                 if (op.op === 'off') return;
+                const known = op.op === 'fill' ? this.woodColor(op) : null, through = S.isThrough(o, i);
                 for (const [rule, d] of this.vectorPaths(L)) {
                     inner += op.op === 'fill'
-                        ? `<path d="${d}" fill="${L.color}" fill-rule="${rule}" stroke="none"/>`
-                        : `<path d="${d}" fill="none" stroke="${L.color === '#ffffff' ? '#999999' : L.color}" stroke-width="1.2" vector-effect="non-scaling-stroke"/>`;
+                        ? `<path d="${d}" fill="${known ? known.color : L.color === '#ffffff' ? L.color : notRed(L.color)}" fill-rule="${rule}" stroke="none"/>`
+                        : `<path d="${d}" fill="none" stroke="${through ? THROUGH : notRed(L.color)}" stroke-width="${through ? 2 : 1.2}" vector-effect="non-scaling-stroke"/>`;
                 }
             });
             return `<g class="cad-object"${rt} data-id="${o.id}"><g transform="translate(${fmt(o.x)} ${fmt(o.y)}) scale(${sx} ${sy})">${inner}</g></g>`;
@@ -4419,7 +4930,7 @@
                 const op = obj.ops[i];
                 return op && op.op !== 'off' && op.power > 0 && op.speed > 0;
             });
-            const rank = i => obj.ops[i].op === 'fill' ? 0 : obj.layers[i].color === '#ff0000' ? 2 : 1;
+            const rank = i => obj.ops[i].op === 'fill' ? 0 : S.isThrough(obj, i) ? 2 : 1;
             return idx.sort((a, b) => rank(a) - rank(b) || a - b);
         }
 

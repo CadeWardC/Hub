@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>LaserEngraving</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>✦</text></svg>">
-    <link rel="stylesheet" href="styles.css?v=16">
+    <link rel="stylesheet" href="styles.css?v=18">
 </head>
 <body>
     <div id="app">
@@ -72,8 +72,20 @@
                         <section class="step hidden" id="step-numbers">
                             <div class="step-head">
                                 <h2>2. Set your numbers</h2>
-                                <button class="link-btn" id="open-presets">Presets</button>
+                                <span class="step-links"><button class="link-btn" id="open-colors">Wood colours</button>
+                                <button class="link-btn" id="open-presets">Presets</button></span>
                             </div>
+                            <details class="item-section wood-bar">
+                                <summary>Your wood (optional)</summary>
+                                <div class="item-section-body">
+                                    <div class="num-grid">
+                                        <label class="num-field"><span>Wood</span><select class="preset-pick" data-wood-select></select></label>
+                                        <label class="num-field"><span>Thickness (mm)</span><input type="number" inputmode="decimal" id="wood-mm" min="0" step="any"></label>
+                                        <label class="num-field"><span>Laser watts</span><input type="number" inputmode="decimal" id="laser-watts" min="0" step="any"></label>
+                                    </div>
+                                    <p class="panel-hint">With a thickness, items that cut through get suggested numbers you can use or ignore.</p>
+                                </div>
+                            </details>
                             <p class="step-note">Burns from the top of the list down.</p>
                             <div class="layers-list" id="layers-list"></div>
                         </section>
@@ -191,6 +203,60 @@
         </div>
     </div>
 
+    <div class="obj-modal-overlay hidden" id="colors-modal">
+        <div class="obj-modal preset-modal colors-modal" role="dialog" aria-labelledby="colors-title">
+            <div class="obj-modal-header">
+                <span class="obj-modal-title" id="colors-title">Wood colours</span>
+                <button class="obj-modal-close" id="colors-close" title="Close" aria-label="Close">×</button>
+            </div>
+            <div class="obj-modal-body">
+                <label class="num-field"><span>Wood</span><select class="preset-pick" data-wood-select></select></label>
+                <div id="colors-list"></div>
+                <div id="colors-tools">
+                    <details class="item-section" open>
+                        <summary>Find the numbers for a colour</summary>
+                        <div class="item-section-body">
+                            <label class="color-field"><span>Colour you want</span><input type="color" id="color-wish" value="#8a5a34"></label>
+                            <div id="color-estimate"></div>
+                        </div>
+                    </details>
+                    <div id="color-manage">
+                        <details class="item-section" open>
+                            <summary>Read a photo of a shade test</summary>
+                            <div class="item-section-body">
+                                <p class="panel-hint">Take it straight from above in daylight, without flash or shadows, with some bare wood all around the squares.</p>
+                                <button class="btn-quiet" id="photo-open">Choose a photo</button>
+                                <input type="file" id="photo-input" accept="image/*" hidden>
+                                <div id="photo-area" class="hidden">
+                                    <p class="panel-hint">Drag the four circles to the outer corners of the block of squares, without the labels. The yellow one goes on the lightest power at the slowest speed, the next one on the darkest power at that speed.</p>
+                                    <div class="photo-frame"><canvas id="photo-canvas"></canvas><svg id="photo-overlay"></svg></div>
+                                    <p class="panel-hint">These must be the numbers of the test in the photo.</p>
+                                    <div class="num-grid" id="photo-fields"></div>
+                                    <button class="btn-quiet" id="photo-read">Read the colours</button>
+                                </div>
+                            </div>
+                        </details>
+                        <details class="item-section">
+                            <summary>Add a colour by hand</summary>
+                            <div class="item-section-body">
+                                <label class="color-field"><span>Colour on the wood</span><input type="color" id="swatch-color" value="#8a5a34"></label>
+                                <div class="num-grid">
+                                    <label class="num-field"><span>Power (%)</span><input type="number" inputmode="decimal" id="swatch-power" min="0" max="100" step="any"></label>
+                                    <label class="num-field"><span>Speed (mm/min)</span><input type="number" inputmode="decimal" id="swatch-speed" min="0" step="any"></label>
+                                    <label class="num-field"><span>Passes</span><input type="number" inputmode="decimal" id="swatch-passes" min="1" step="1" value="1"></label>
+                                </div>
+                                <button class="btn-quiet" id="swatch-add">Add this colour</button>
+                            </div>
+                        </details>
+                        <label class="color-field"><span>Bare wood</span><input type="color" id="color-base"></label>
+                        <div class="card-links"><button class="link-btn" id="wood-rename">Rename this wood</button>
+                        <button class="link-btn danger" id="wood-delete">Delete this wood</button></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Layer Context Menu -->
     <div class="context-menu hidden" id="layer-context-menu">
         <button class="context-menu-item" data-ctx="rename">Rename</button>
@@ -230,7 +296,9 @@
     </div>
 
     <script src="vector.js?v=7"></script>
-    <script src="settings.js?v=3"></script>
-    <script src="script.js?v=34"></script>
+    <script src="settings.js?v=4"></script>
+    <script src="colors.js?v=3"></script>
+    <script src="starter-wood.js?v=1"></script>
+    <script src="script.js?v=36"></script>
 </body>
 </html>

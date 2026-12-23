@@ -32,6 +32,17 @@
         return out;
     }
 
+    // Lines that go all the way through the wood, drawn red. The user's choice;
+    // until then drawn outlines cut, and SVG lines cut when they are red.
+    function isThrough(obj, i) {
+        if (obj.type === 'vector') {
+            const op = obj.ops[i];
+            return op.op === 'line' && (op.through === undefined ? obj.layers[i].color === '#ff0000' : op.through);
+        }
+        if (obj.type !== 'polyline' && (obj.mode !== 'cut' || (obj.type !== 'rect' && obj.type !== 'ellipse'))) return false;
+        return obj.through !== false;
+    }
+
     // ---------- Pictures in shade sections ----------
 
     // The greys are cut into equal sections, darkest first, each with its own
@@ -159,7 +170,7 @@
     }
 
     const api = {
-        isSet, blankOp, switchOp, needs, state, clearOldGuesses,
+        isSet, blankOp, switchOp, isThrough, needs, state, clearOldGuesses,
         usesSections, blankShades, upgradeShades, shadeIndex, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, peak
     };
     if (typeof window !== 'undefined') window.LaserSettings = api;
