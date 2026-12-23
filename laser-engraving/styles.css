@@ -1334,7 +1334,7 @@ button:focus-visible, summary:focus-visible, select:focus-visible {
 .shade-list { margin: 0.6rem 0; }
 .shade-row {
     display: grid;
-    grid-template-columns: 24px 1fr 6.5rem auto;
+    grid-template-columns: 24px 1fr 4.6rem 5.4rem;
     align-items: center;
     gap: 0.6rem;
     margin-bottom: 0.35rem;
@@ -1355,6 +1355,9 @@ button:focus-visible, summary:focus-visible, select:focus-visible {
     border-radius: 8px;
     outline: none;
 }
+.shade-row input:disabled { opacity: 0.35; }
+.shade-row input:disabled::placeholder { color: transparent; }
+.shade-head { font-size: 0.75rem; color: #a1a1aa; }
 .shade-row input:focus { border-color: #fafafa; }
 .shade-row input.needs { border-color: #fbbf24; }
 .shade-row input.needs::placeholder { color: #fbbf24; opacity: 0.9; }

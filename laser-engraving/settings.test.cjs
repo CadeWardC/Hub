@@ -104,20 +104,26 @@ test('emptying a number box unsets it', () => {
     assert.equal(read('passes', '2.7'), 2);
 });
 
+const shade = (power, speed = null) => ({ power, speed });
+
 test('shade sections need a speed and a power each; 0 means unburned', () => {
-    const pic = { type: 'image', engraveMode: 'sections', shades: S.blankShades(4), power: 40, speed: null };
-    assert.deepEqual(pic.shades, [null, null, null, 0]);
+    const pic = { type: 'image', engraveMode: 'sections', shades: S.blankShades(4), power: 40, speed: 900 };
+    assert.deepEqual(pic.shades, [shade(null), shade(null), shade(null), shade(0)]);
     assert.equal(S.state(pic), 'needs');
-    pic.shades = [70, null, 20, 0];
-    pic.speed = 3000;
+    pic.shades = [shade(70, 3000), shade(40), shade(20, 3000), shade(0)];
     assert.equal(S.state(pic), 'needs');
-    pic.shades = [70, 40, 20, 0];
+    pic.shades = [shade(70, 3000), shade(40, 2000), shade(20, 3000), shade(0)];
     assert.equal(S.state(pic), 'ready');
-    assert.equal(S.state({ ...pic, speed: null }), 'needs');
-    assert.equal(S.state({ ...pic, shades: [0, 0, 0, 0] }), 'off');
-    assert.deepEqual(S.evenShades([60, null, null, 0]), [60, 40, 20, 0]);
-    assert.equal(S.evenShades([null, null, 0]), null);
-    assert.deepEqual(S.resizeShades([60, 40, 20, 0], 3), [60, null, 0]);
+    // Files from when sections shared the picture's speed.
+    const old = { type: 'image', shades: [70, 0], speed: 3000 };
+    S.upgradeShades(old);
+    assert.deepEqual(old.shades, [shade(70, 3000), shade(0, 3000)]);
+    assert.equal(S.state({ ...pic, shades: [shade(0), shade(0)] }), 'off');
+    assert.deepEqual(S.evenShades([shade(60, 3000), shade(null), shade(null), shade(0)]),
+        [shade(60, 3000), shade(40, 3000), shade(20, 3000), shade(0)]);
+    assert.deepEqual(S.evenShades([shade(60, 1000), shade(null), shade(20, 3000)])[1], shade(40, 2000));
+    assert.equal(S.evenShades([shade(null), shade(null), shade(0)]), null);
+    assert.deepEqual(S.resizeShades([shade(60, 900), shade(40, 900), shade(0)], 4), [shade(60, 900), shade(null), shade(null), shade(0)]);
     assert.deepEqual([0, 63, 64, 127, 128, 255].map(g => S.shadeIndex(g, 4)), [0, 0, 1, 1, 2, 3]);
 });
 
@@ -128,7 +134,8 @@ test('a shade test is filled in from numbers used for filling, never from a cut'
     assert.deepEqual(S.testGrid(S.testDefaults(null)).speeds, [2000, 4000, 6000]);
     assert.equal(S.testGrid({ ...t, to: null }), null);
     assert.equal(S.fillNumbers({ type: 'rect', mode: 'cut', power: 90, speed: 200 }), null);
-    assert.equal(S.fillNumbers({ type: 'image', engraveMode: 'sections', shades: [55, null, 0], speed: 2000 }).power, 55);
+    const best = S.fillNumbers({ type: 'image', engraveMode: 'sections', shades: [shade(55, 1200), shade(null), shade(0)], speed: 2000 });
+    assert.deepEqual([best.power, best.speed], [55, 1200]);
 });
 
 test('a shade test burns every patch, turned or not, and stays out of the job', async () => {

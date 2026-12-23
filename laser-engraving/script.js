@@ -1635,9 +1635,14 @@
                     : st === 'needs' ? (on.length > 1 ? `${left} of ${on.length} colours need numbers` : 'Needs numbers')
                     : on.length > 1 ? `${on.length} colours set`
                     : o.type === 'shadetest' ? 'Test, exported on its own'
-                    : S.usesSections(o) ? `${o.shades.filter(p => p > 0).length} shades, up to ${fmt(S.peak(o).power)}% at ${fmt(o.speed)} mm/min`
+                    : S.usesSections(o) ? `${o.shades.filter(s => s.power > 0).length} shades, up to ${fmt(S.peak(o).power)}%`
                     : `${fmt(on[0].power)}% at ${fmt(on[0].speed)} mm/min${(on[0].passes || 1) > 1 ? ` × ${on[0].passes}` : ''}`;
             }
+            // An unburned section needs no speed.
+            const picked = this.objects.find(x => x.id === this.selectedId);
+            this.dom.panelBody.querySelectorAll('[data-shade-key="speed"]').forEach(el => {
+                el.disabled = !!(picked && picked.shades && picked.shades[el.dataset.shade] && picked.shades[el.dataset.shade].power === 0);
+            });
             this.dom.panelBody.querySelectorAll('[data-required]').forEach(el => el.classList.toggle('needs', this.isEmptyNumber(el)));
             this.dom.exportBtn.classList.toggle('blocked', needs.length > 0);
             this.dom.exportBtn.disabled = !needs.length && !ready.length && !test;
@@ -1668,7 +1673,7 @@
         // A section may be 0 (left unburned); every other number must be above 0.
         isEmptyNumber(el) {
             const v = parseFloat(el.value);
-            return el.dataset.shade != null ? !(v >= 0) : !(v > 0);
+            return !el.disabled && (el.dataset.shadeKey === 'power' ? !(v >= 0) : !(v > 0));
         }
 
         // Typed text -> stored value: null when a power or speed box is empty or
@@ -1686,8 +1691,8 @@
             if (!obj || !el.dataset) return;
             const { num, shade, test } = el.dataset;
             if (!num && shade == null && !test) return;
-            const from = shade != null ? obj.shades : test ? obj.test : obj.type === 'vector' ? obj.ops[Number(el.dataset.vl)] : obj;
-            const v = from && from[shade != null ? shade : test || num];
+            const from = shade != null ? obj.shades[shade] : test ? obj.test : obj.type === 'vector' ? obj.ops[Number(el.dataset.vl)] : obj;
+            const v = from && from[el.dataset.shadeKey || test || num];
             el.value = v == null ? '' : fmt(v);
         }
 
@@ -1703,14 +1708,14 @@
         // ---------- ITEM CARD ----------
 
         // Number boxes for one item, or for one colour (i) of an SVG.
-        numbersHTML(n, i, noPower) {
+        numbersHTML(n, i, passesOnly) {
             const box = (key, label, attrs, required) => `
                 <label class="num-field"><span>${label}</span>
                     <input type="number" inputmode="decimal" ${attrs} data-num="${key}"${required ? ' data-required placeholder="Set this"' : ''}
                         ${i == null ? `id="prop-${key}"` : `data-vl="${i}" data-vk="${key}"`} value="${n[key] == null ? '' : fmt(n[key])}"></label>`;
             return `<div class="num-grid">
-                ${noPower ? '' : box('power', 'Power (%)', 'min="0" max="100" step="any"', true)}
-                ${box('speed', 'Speed (mm/min)', 'min="0" step="any"', true)}
+                ${passesOnly ? '' : box('power', 'Power (%)', 'min="0" max="100" step="any"', true)}
+                ${passesOnly ? '' : box('speed', 'Speed (mm/min)', 'min="0" step="any"', true)}
                 ${box('passes', 'Passes', 'min="1" step="1"')}
                 ${i != null && n.op === 'fill' ? box('interval', 'Line gap (mm)', 'min="0.02" max="2" step="0.01"') : ''}
             </div>`;
@@ -1756,16 +1761,18 @@
             }
             const n = obj.shades.length;
             return `
-                <p class="panel-hint">The greys are split into sections, each with its own power. 0 leaves a section unburned.</p>
+                <p class="panel-hint">The greys are split into sections, each with its own power and speed. Power 0 leaves a section unburned.</p>
                 <label class="num-field shade-count"><span>Sections</span>
                     <select class="preset-pick" data-shade-count>${[2, 3, 4, 5, 6, 7, 8].map(k => `<option${k === n ? ' selected' : ''}>${k}</option>`).join('')}</select></label>
-                <div class="shade-list">${obj.shades.map((p, i) => `
-                    <label class="shade-row">
+                <div class="shade-list">
+                    <div class="shade-row shade-head"><span></span><span></span><span>Power (%)</span><span>mm/min</span></div>
+                    ${obj.shades.map((s, i) => `
+                    <div class="shade-row">
                         <span class="shade-swatch" style="background:rgb(${Array(3).fill(Math.round(i / (n - 1) * 255)).join()})"></span>
                         <span>${i === 0 ? 'Darkest' : i === n - 1 ? 'Lightest' : `Shade ${i + 1}`}</span>
-                        <input type="number" inputmode="decimal" min="0" max="100" step="any" data-required data-shade="${i}" placeholder="Set this" value="${p == null ? '' : fmt(p)}" aria-label="Power for section ${i + 1} (%)">
-                        <span>%</span>
-                    </label>`).join('')}
+                        ${[['power', 'max="100"', 'Power (%)'], ['speed', '', 'Speed (mm/min)']].map(([key, max, label]) => `
+                        <input type="number" inputmode="decimal" min="0" ${max} step="any" data-required data-shade="${i}" data-shade-key="${key}" placeholder="Set" value="${s[key] == null ? '' : fmt(s[key])}" aria-label="${label} for section ${i + 1}">`).join('')}
+                    </div>`).join('')}
                 </div>
                 ${n > 2 ? '<button class="btn-quiet" data-card-act="even">Space the middle ones evenly</button>' : ''}`;
         }
@@ -1899,10 +1906,10 @@
         }
 
         onShadeInput(obj, el) {
-            const v = parseFloat(el.value);
-            const power = Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : null;
-            const i = Number(el.dataset.shade);
-            if (obj.shades[i] !== power) this.setShades(obj, obj.shades.map((p, k) => k === i ? power : p));
+            const i = Number(el.dataset.shade), key = el.dataset.shadeKey;
+            // Unlike elsewhere, a typed power of 0 means something: unburned.
+            const value = key === 'power' && parseFloat(el.value) === 0 ? 0 : this.readNumber(key, el.value);
+            if (obj.shades[i][key] !== value) this.setShades(obj, obj.shades.map((s, k) => k === i ? { ...s, [key]: value } : s));
         }
 
         setShades(obj, shades) {
@@ -2207,7 +2214,7 @@
                 const newStyle = e.target.dataset.setStyle;
                 if (newStyle && obj.type === 'image') {
                     const oldStyle = obj.engraveMode;
-                    if (newStyle === 'sections' && !obj.shades) obj.shades = S.blankShades(4);
+                    if (newStyle === 'sections' && !obj.shades) obj.shades = S.blankShades(4, obj.speed);
                     obj.engraveMode = newStyle;
                     this.pushUndo({ type: 'property', objId: obj.id, prop: 'engraveMode', oldVal: oldStyle, newVal: newStyle });
                     this.updatePropertiesPanel();
@@ -2663,6 +2670,7 @@
 
             // Restore objects verbatim — addObject() would renumber ids and rename layers.
             this.objects = data.objects.map(o => JSON.parse(JSON.stringify(o)));
+            this.objects.forEach(o => { if (o.type === 'image') S.upgradeShades(o); });
             this.objects.forEach(o => { if (o.font) o.font = cleanFontName(o.font); });
             this.objects.forEach(o => {
                 if (o.visible === undefined) o.visible = true;
@@ -2882,7 +2890,7 @@
             const top = S.peak(obj), cut = S.usesSections(obj);
             lines.push(`; --- Layer: ${obj.name} (${obj.type}) ---`);
             lines.push(`; Speed: ${fmt(top.speed)}, Power: ${fmt(top.power)}`);
-            if (cut) lines.push(`; Shade sections, darkest first: ${obj.shades.map(p => `${fmt(p)}%`).join(', ')}`);
+            if (cut) lines.push(`; Shade sections, darkest first: ${obj.shades.map(s => s.power === 0 ? 'unburned' : `${fmt(s.power)}% at ${fmt(s.speed)}`).join(', ')}`);
             lines.push(`; Mode: ${modeLabel}`);
             if (obj.presetName && !cut) lines.push(`; Preset: ${obj.presetName}`);
             if ((obj.passes || 1) > 1) lines.push(`; Passes: ${obj.passes || 1}`);
@@ -3180,10 +3188,11 @@
                     
                     const lines = [];
                     const pwrOn = Math.round(obj.power * 10); // Standard GRBL S0-S1000 scale
-                    const sections = S && S.usesSections(obj) ? obj.shades.map(p => Math.round(p * 10)) : null;
-                    const f = fmt(obj.speed);
+                    const sections = S && S.usesSections(obj) ? obj.shades.map(s => ({ power: Math.round(s.power * 10), speed: s.speed })) : null;
+                    // Gaps inside the artwork are crossed at the fastest speed in use.
+                    const gapSpeed = sections ? S.peak(obj).speed : obj.speed;
                     const passes = estimateOnly ? 1 : (obj.passes || 1);
-                    let scanDistance = 0;
+                    let scanMinutes = 0;
                     
                     // Scan in the image's own frame and map each point out through mp().
                     // Rows stay parallel to the image's edges, so a rotated engrave
@@ -3237,7 +3246,7 @@
                             const lyRow = obj.y + r * step;
                             const isEven = r % 2 === 0;
                             
-                            const rowPowers = [];
+                            const rowPowers = [], rowSpeeds = [];
                             for (let c = 0; c < cols; c++) {
                                 const idx = (r * cols + c) * 4;
                                 const rVal = data[idx];
@@ -3245,14 +3254,16 @@
                                 const bVal = data[idx + 2];
                                 const aVal = data[idx + 3];
                                 
-                                let sVal = 0;
+                                let sVal = 0, speed = gapSpeed;
                                 if (aVal < 10) {
                                     sVal = 0;
                                 } else {
                                     const gray = 0.299 * rVal + 0.587 * gVal + 0.114 * bVal;
                                     if (sections) {
-                                        // Each section of the greys burns at its own power.
-                                        sVal = sections[S.shadeIndex(gray, sections.length)];
+                                        // Each section of the greys burns at its own power and speed.
+                                        const section = sections[S.shadeIndex(gray, sections.length)];
+                                        sVal = section.power;
+                                        if (sVal) speed = section.speed;
                                     } else if (obj.engraveMode === 'grayscale') {
                                         // Map 0-255 grayscale (white to black) to 0-pwrOn S scale
                                         sVal = Math.round(pwrOn * (1 - gray / 255));
@@ -3262,18 +3273,20 @@
                                     }
                                 }
                                 rowPowers.push(sVal);
+                                rowSpeeds.push(speed);
                             }
                             
                             // Reverse reading direction for bi-directional travel (odd rows)
                             if (!isEven) {
                                 rowPowers.reverse();
+                                rowSpeeds.reverse();
                             }
                             
                             const groups = [];
                             for (let i = 0; i < rowPowers.length; i++) {
                                 const p = rowPowers[i];
-                                if (groups.length === 0 || groups[groups.length - 1].power !== p) {
-                                    groups.push({ power: p, count: 1 });
+                                if (groups.length === 0 || groups[groups.length - 1].power !== p || groups[groups.length - 1].speed !== rowSpeeds[i]) {
+                                    groups.push({ power: p, speed: rowSpeeds[i], count: 1 });
                                 } else {
                                     groups[groups.length - 1].count++;
                                 }
@@ -3299,7 +3312,10 @@
                             const leadX = paddedX(rowStartX, lyRow, -direction);
                             if (estimateOnly) {
                                 const endX = rowStartX + direction * groups.reduce((sum, g) => sum + g.count * step, 0);
-                                scanDistance += Math.abs(paddedX(endX, lyRow, direction) - leadX);
+                                // Run-up and run-out go at the speed of the burn beside them.
+                                scanMinutes += Math.abs(rowStartX - leadX) / groups[0].speed
+                                    + groups.reduce((sum, g) => sum + g.count * step / g.speed, 0)
+                                    + Math.abs(paddedX(endX, lyRow, direction) - endX) / groups[groups.length - 1].speed;
                                 continue;
                             }
                             if (!Number.isFinite(currentX) || Math.abs(currentX - leadX) > 1e-8 || Math.abs(currentY - lyRow) > 1e-8) {
@@ -3307,14 +3323,16 @@
                                 currentX = leadX;
                                 currentY = lyRow;
                             }
-                            lines.push(emit('G1', rowStartX, lyRow, ` S0 F${f}`));
+                            let feed = groups[0].speed;
+                            lines.push(emit('G1', rowStartX, lyRow, ` S0 F${fmt(feed)}`));
 
                             let accumX = rowStartX;
                             for (const g of groups) {
                                 const dx = g.count * step;
                                 accumX = isEven ? (accumX + dx) : (accumX - dx);
-                                if (isFirstMove) {
-                                    lines.push(emit('G1', accumX, lyRow, ` S${g.power} F${f}`));
+                                if (isFirstMove || g.speed !== feed) {
+                                    feed = g.speed;
+                                    lines.push(emit('G1', accumX, lyRow, ` S${g.power} F${fmt(feed)}`));
                                     isFirstMove = false;
                                 } else {
                                     lines.push(emit('G1', accumX, lyRow, ` S${g.power}`));
@@ -3327,7 +3345,7 @@
                         }
                     }
                     lines.push('M5');
-                    resolve(estimateOnly ? scanDistance / obj.speed * 60 * Math.max(1, Math.ceil(obj.passes || 1)) : lines);
+                    resolve(estimateOnly ? scanMinutes * 60 * Math.max(1, Math.ceil(obj.passes || 1)) : lines);
                     } catch (error) { reject(error); }
                 };
                 img.onerror = reject;
@@ -3476,7 +3494,7 @@
                 const mask = restoreAlpha ? `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" ${bounds} style="mask-type:alpha"><image ${bounds} href="${o.grayscaleHref}"/></mask></defs>` : '';
                 // Discrete filter steps match shadeIndex(); unburned sections show white.
                 const cut = S.usesSections(o);
-                const greys = cut ? o.shades.map((p, i) => p === 0 ? 1 : fmt(i / (o.shades.length - 1))).join(' ') : '';
+                const greys = cut ? o.shades.map((s, i) => s.power === 0 ? 1 : fmt(i / (o.shades.length - 1))).join(' ') : '';
                 const filter = cut ? `<defs><filter id="shades-${o.id}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feComponentTransfer>${['R', 'G', 'B'].map(c => `<feFunc${c} type="discrete" tableValues="${greys}"/>`).join('')}</feComponentTransfer></filter></defs>` : '';
                 return `${mask}${filter}<image class="cad-object" ${bounds} href="${imgHref}" style="filter:${cut ? `url(#shades-${o.id})` : 'grayscale(1)'}"${restoreAlpha ? ` mask="url(#${maskId})"` : ''}${rt} data-id="${o.id}"/>`;
             }
