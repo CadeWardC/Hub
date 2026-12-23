@@ -64,6 +64,75 @@
     // Section of one grey value (0 black to 255 white).
     const shadeIndex = (gray, n) => Math.min(n - 1, Math.max(0, Math.floor(gray / 255 * n)));
 
+    // Turns RGBA pixels grey in place. With pinks, pink and purple come out light
+    // and gold, brown and green darker, so a tongue stands out from golden fur
+    // that has the same brightness. Greys stay the same either way.
+    function toGrey(data, pinks) {
+        const [r, g, b] = pinks ? [0.5, -0.5, 1] : [0.299, 0.587, 0.114];
+        for (let i = 0; i < data.length; i += 4) {
+            const v = Math.round(r * data[i] + g * data[i + 1] + b * data[i + 2]);
+            data[i] = data[i + 1] = data[i + 2] = Math.max(0, Math.min(255, v));
+        }
+    }
+
+    // Whether more than 1% of the pixels have a clear colour.
+    function hasColor(data) {
+        let n = 0;
+        for (let i = 0; i < data.length; i += 4) {
+            if (data[i + 3] >= 10 && Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]) > 24) n++;
+        }
+        return n > data.length / 400;
+    }
+
+    // More contrast for a picture: spreads its greys over the whole range, part by
+    // part, so fur or skin that is all middle grey gets real darks and lights.
+    // Changes RGBA pixels in place. Blank (245+) and see-through pixels stay as
+    // they are, and pale areas such as a soft shadow never get darker.
+    function boostContrast(data, w, h) {
+        const BLANK = 245, TILES = 3, LIMIT = 2;
+        const grey = i => Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
+        const side = Math.min(w, h) / TILES, nx = Math.max(1, Math.round(w / side)), ny = Math.max(1, Math.round(h / side));
+        const tiles = Array.from({ length: nx * ny }, () => new Float64Array(BLANK)), all = new Float64Array(BLANK);
+        let total = 0;
+        for (let y = 0; y < h; y++) {
+            const row = Math.floor(y * ny / h) * nx;
+            for (let x = 0; x < w; x++) {
+                const i = (y * w + x) * 4, g = grey(i);
+                if (data[i + 3] < 10 || g >= BLANK) continue;
+                tiles[row + Math.floor(x * nx / w)][g]++;
+                all[g]++;
+                total++;
+            }
+        }
+        // One flat grey has no contrast to bring out.
+        if (all.filter(v => v > 0).length < 2) return;
+        const share = w * h / tiles.length / 4;
+        const maps = tiles.map(t => {
+            // Some of the whole picture in every part keeps near-empty parts calm.
+            const hist = t.map((v, g) => v + all[g] / total * share), sum = hist.reduce((a, b) => a + b, 0);
+            const cap = LIMIT / BLANK;
+            let over = 0, run = 0;
+            for (let g = 0; g < BLANK; g++) { hist[g] /= sum; over += Math.max(0, hist[g] - cap); }
+            return hist.map(v => (run += Math.min(v, cap) + over / BLANK) * (BLANK - 1));
+        });
+        const spot = (p, size, n) => {
+            const v = Math.max(0, Math.min(n - 1, (p + 0.5) * n / size - 0.5)), a = Math.floor(v);
+            return [a, Math.min(n - 1, a + 1), v - a];
+        };
+        for (let y = 0; y < h; y++) {
+            const [y0, y1, fy] = spot(y, h, ny);
+            for (let x = 0; x < w; x++) {
+                const i = (y * w + x) * 4, g = grey(i);
+                if (data[i + 3] < 10 || g >= BLANK) continue;
+                const [x0, x1, fx] = spot(x, w, nx);
+                const at = r => maps[r * nx + x0][g] * (1 - fx) + maps[r * nx + x1][g] * fx;
+                let v = at(y0) * (1 - fy) + at(y1) * fy;
+                if (v < g) v += (g - v) * Math.max(0, Math.min(1, (g - 195) / 25));
+                data[i] = data[i + 1] = data[i + 2] = Math.round(v);
+            }
+        }
+    }
+
     const tenth = v => Math.round(v * 10) / 10;
 
     // Another number of sections: the two ends keep their numbers.
@@ -171,7 +240,7 @@
 
     const api = {
         isSet, blankOp, switchOp, isThrough, needs, state, clearOldGuesses,
-        usesSections, blankShades, upgradeShades, shadeIndex, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, peak
+        usesSections, blankShades, upgradeShades, shadeIndex, toGrey, hasColor, boostContrast, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, peak
     };
     if (typeof window !== 'undefined') window.LaserSettings = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

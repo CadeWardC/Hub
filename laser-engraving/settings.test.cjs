@@ -190,3 +190,32 @@ test('a test row is swept at one speed, with a run-up and only its squares burne
     assert.ok(lines.filter(l => l.startsWith('G1')).every(l => l.endsWith('F6000')));
     assert.equal(lines.filter(l => l.startsWith('G0')).length, 80);
 });
+
+test('more contrast spreads middle greys and leaves blank, clear and pale pixels alone', () => {
+    const w = 60, h = 60, data = new Uint8ClampedArray(w * h * 4);
+    const put = (i, g, a = 255) => { data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = g; data[i * 4 + 3] = a; };
+    for (let i = 0; i < w * h; i++) put(i, 110 + (i * 7) % 60);
+    put(0, 255); put(1, 120, 0); put(2, 235);
+    const before = data.slice();
+    S.boostContrast(data, w, h);
+    const greys = [...data].filter((_, i) => i % 4 === 0).slice(3);
+    assert.ok(Math.max(...greys) - Math.min(...greys) > 59 * 1.4);
+    assert.deepEqual([...data.slice(0, 8)], [...before.slice(0, 8)]);
+    assert.ok(data[8] >= 235);
+    // Darker pixels stay darker.
+    const pairs = [...before].map((g, i) => [g, data[i]]).filter((_, i) => i % 4 === 0 && i > 12 && i < 80).sort((a, b) => a[0] - b[0]);
+    assert.ok(pairs.every((p, i) => !i || p[1] >= pairs[i - 1][1] - 3));
+    const flat = new Uint8ClampedArray(400).fill(128);
+    S.boostContrast(flat, 10, 10);
+    assert.ok(flat.every(v => v === 128));
+});
+
+test('making pinks lighter lifts a tongue above golden fur and keeps greys', () => {
+    const grey = (rgb, pinks) => { const d = new Uint8ClampedArray([...rgb, 255]); S.toGrey(d, pinks); return d[0]; };
+    const tongue = [205, 125, 165], fur = [200, 140, 80];
+    assert.ok(Math.abs(grey(tongue) - grey(fur)) < 12);
+    assert.ok(grey(tongue, true) - grey(fur, true) > 60);
+    for (const v of [0, 90, 255]) assert.deepEqual([grey([v, v, v]), grey([v, v, v], true)], [v, v]);
+    assert.equal(S.hasColor(new Uint8ClampedArray(400).fill(120)), false);
+    assert.equal(S.hasColor(new Uint8ClampedArray([...tongue, 255])), true);
+});

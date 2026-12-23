@@ -122,9 +122,9 @@
         const starter = !out.starter && C && C.cleanWood(window.LaserStarterWood);
         if (starter && !out.list.some(w => w.name === starter.name)) out.list.push(starter);
         out.starter = true;
-        // Copies saved before the back of that test was looked at learn how deep it went.
+        // Saved copies of that test follow what has been learned about it since.
         const known = C && C.cleanWood(window.LaserStarterWood);
-        if (known) for (const w of out.list) if (!w.deep && JSON.stringify(w.swatches) === JSON.stringify(known.swatches)) w.deep = known.deep;
+        if (known) for (const w of out.list) if (JSON.stringify(w.swatches) === JSON.stringify(known.swatches)) w.deep = known.deep;
         return out;
     }
     const ROT_HANDLE_GAP = 24;   // screen px between the top edge and the rotate grip
@@ -792,29 +792,14 @@
                         const dw = canvas.width = Math.max(1, Math.round(part.width * ratio));
                         const dh = canvas.height = Math.max(1, Math.round(part.height * ratio));
 
-                        // Create grayscale version
                         ctx.drawImage(img, part.x, part.y, part.width, part.height, 0, 0, dw, dh);
-                        const grayImageData = ctx.getImageData(0, 0, dw, dh);
-                        const data = grayImageData.data;
-                        for (let i = 0; i < data.length; i += 4) {
-                            const g = Math.round(0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]);
-                            data[i] = g;
-                            data[i + 1] = g;
-                            data[i + 2] = g;
-                        }
-                        ctx.putImageData(grayImageData, 0, 0);
-                        const grayscaleHref = canvas.toDataURL('image/png');
-
-                        // Create dithered version from grayscale
-                        ditherImageData(grayImageData);
-                        ctx.putImageData(grayImageData, 0, 0);
-                        const ditheredHref = canvas.toDataURL('image/png');
+                        const copies = pictureCopies(canvas, false);
 
                         const mm = 100 / Math.max(part.width, part.height);
                         const width = part.width * mm, height = part.height * mm;
                         return {
                             x: (this.bed.x - width) / 2, y: (this.bed.y - height) / 2, width, height,
-                            href: ditheredHref, grayscaleHref, ditheredHref, pxWidth: dw, pxHeight: dh
+                            ...copies, pxWidth: dw, pxHeight: dh
                         };
                     };
                     this.addObject({
@@ -822,6 +807,7 @@
                         ...picture(visible),
                         ditherAlphaPreserved: true,
                         engraveMode: 'dither',
+                        contrast: true,
                         mode: 'engrave',
                         power: null,
                         speed: null
@@ -1795,16 +1781,98 @@
             }).join('');
         }
 
+        // Pictures from older projects get their contrast copy made here.
+        async setContrast(obj, on) {
+            if (on && !obj.contrastHref) {
+                const source = obj.grayscaleHref || obj.href, img = new Image();
+                img.src = source;
+                try { await img.decode(); } catch { alert('The picture could not be read.'); this.updatePropertiesPanel(); return; }
+                const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+                const w = canvas.width = img.naturalWidth, h = canvas.height = img.naturalHeight;
+                ctx.drawImage(img, 0, 0);
+                const pixels = ctx.getImageData(0, 0, w, h);
+                S.boostContrast(pixels.data, w, h);
+                ctx.putImageData(pixels, 0, 0);
+                // Cropped or undone while loading: that picture needs its own copy.
+                if ((obj.grayscaleHref || obj.href) !== source) return this.setContrast(obj, on);
+                obj.contrastHref = canvas.toDataURL('image/png');
+            }
+            if (obj.contrast !== on) {
+                this.pushUndo({ type: 'property', objId: obj.id, prop: 'contrast', oldVal: obj.contrast, newVal: on });
+                obj.contrast = on;
+            }
+            this.renderObjects();
+            this.renderSelection();
+            this.updatePropertiesPanel();
+        }
+
+        // Mixes the greys again from the colours. Projects from before the colours
+        // were kept ask for the photo once; it takes the same place and numbers.
+        async setPinks(obj, on) {
+            const back = () => this.updatePropertiesPanel();
+            const load = async href => { const img = new Image(); img.src = href; await img.decode(); return img; };
+            const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
+            try {
+                if (obj.colorHref) {
+                    const img = await load(obj.colorHref);
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    ctx.drawImage(img, 0, 0);
+                } else {
+                    back();
+                    const file = await new Promise(resolve => {
+                        const input = document.createElement('input');
+                        input.type = 'file';
+                        input.accept = 'image/*';
+                        input.onchange = () => resolve(input.files[0]);
+                        input.oncancel = () => resolve(null);
+                        input.click();
+                    });
+                    if (!file) return;
+                    const url = URL.createObjectURL(file);
+                    const img = await load(url).finally(() => URL.revokeObjectURL(url));
+                    canvas.width = img.naturalWidth;
+                    canvas.height = img.naturalHeight;
+                    ctx.drawImage(img, 0, 0);
+                    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    if (!S.hasColor(pixels.data)) { alert('This photo has no colours, so there are no pinks to make lighter.'); return; }
+                    // The same photo, whole or without its blank edges: whichever has the item's shape.
+                    const off = b => Math.abs(Math.log(b.width / b.height / (obj.pxWidth / obj.pxHeight)));
+                    const part = [getVisibleImageBounds(pixels), getArtBounds(pixels)].filter(Boolean).sort((a, b) => off(a) - off(b))[0];
+                    if (!part || off(part) > 0.02) { alert('This photo has a different shape from the picture here. Pick the photo you used before, or add it as a new picture.'); return; }
+                    const ratio = Math.min(1, 800 / Math.max(part.width, part.height));
+                    canvas.width = Math.max(1, Math.round(part.width * ratio));
+                    canvas.height = Math.max(1, Math.round(part.height * ratio));
+                    ctx.drawImage(img, part.x, part.y, part.width, part.height, 0, 0, canvas.width, canvas.height);
+                }
+            } catch {
+                alert('The picture could not be read.');
+                back();
+                return;
+            }
+            // Removed or replaced while the picture was being read: leave it.
+            if (!this.objects.includes(obj)) return;
+            const { colorHref, ...copies } = pictureCopies(canvas, on);
+            this.replaceCropped(obj, { ...obj, ...copies, colorHref: obj.colorHref || colorHref, pinks: on, ditherAlphaPreserved: true,
+                pxWidth: canvas.width, pxHeight: canvas.height }, '');
+        }
+
         pictureStyleHTML(obj) {
+            const pinks = obj.colorHref === null ? '' : `<label class="board-check"><input type="checkbox" data-pinks${obj.pinks ? ' checked' : ''}> Make pinks lighter (tongues, lips)${obj.colorHref ? '' : ': asks for the colour photo again'}</label>`;
+            const contrast = `<label class="board-check"><input type="checkbox" data-contrast${obj.contrast ? ' checked' : ''}> More contrast (deeper darks, more bare wood)</label>`;
             if (!S.usesSections(obj)) {
                 return `<p class="panel-hint">${obj.engraveMode === 'grayscale'
                     ? 'Power follows the picture: black burns at your full power, lighter greys at less, white not at all.'
                     : 'One power. Closer or wider dots make the greys.'}</p>
+                    ${obj.engraveMode === 'grayscale' ? contrast : ''}
+                    ${pinks}
                     <button class="btn-quiet" data-card-act="calc-fast">Calculate fast, good-looking settings</button>`;
             }
             const n = obj.shades.length;
             return `
                 <p class="panel-hint">The greys are split into sections, each with its own power and speed. Power 0 leaves a section unburned.</p>
+                ${contrast}
+                ${pinks}
                 <label class="num-field shade-count"><span>Sections</span>
                     <select class="preset-pick" data-shade-count>${[2, 3, 4, 5, 6, 7, 8].map(k => `<option${k === n ? ' selected' : ''}>${k}</option>`).join('')}</select></label>
                 <div class="shade-list">
@@ -2056,7 +2124,7 @@
             const last = this.undoStack[this.undoStack.length - 1];
             const cropped = last && last.type === 'crop' && last.after.id === obj.id;
             this.dom.panelBody.innerHTML = `
-                ${cropped ? '<p class="panel-hint">Blank edges were cropped. Undo now if you want them back.</p>' : ''}
+                ${cropped && last.note ? `<p class="panel-hint">${last.note}</p>` : ''}
                 <div class="item-numbers">${numbers}</div>
                 ${size}${picture}
                 <div class="card-links card-end">
@@ -2099,6 +2167,8 @@
             }
             if (e.target.dataset.shade != null) { this.onShadeInput(obj, e.target); return; }
             if (e.target.dataset.test) { this.onShadeTestInput(obj, e.target); return; }
+            if (e.target.dataset.pinks != null) { this.setPinks(obj, e.target.checked); return; }
+            if (e.target.dataset.contrast != null) { this.setContrast(obj, e.target.checked); return; }
             if (e.target.dataset.shadeCount != null) {
                 this.setShades(obj, S.resizeShades(obj.shades, Number(e.target.value)));
                 this.updatePropertiesPanel();
@@ -3191,8 +3261,9 @@
         }
 
         // Dots are burned from the dithered copy, everything else from the greys.
+        // With More contrast on, those greys are the spread-out ones.
         imageSource(o) {
-            return o.engraveMode === 'grayscale' || o.engraveMode === 'sections' ? (o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
+            return o.engraveMode === 'grayscale' || o.engraveMode === 'sections' ? ((o.contrast && o.contrastHref) || o.grayscaleHref || o.href) : (o.ditheredHref || o.href);
         }
 
         // x moved up to length mm along direction, but never off the bed.
@@ -4087,13 +4158,19 @@
                 <button class="link-btn" data-card-act="pick-color" data-vl="${i}">Pick a wood colour</button></div>`;
         }
 
+        // What the user has burned on a board this thin without going through.
+        okText(wood) {
+            return wood.deep.ok.filter(o => this.wood.mm >= o.mm)
+                .map(o => ` Up to ${fmt(o.power)}% at ${fmt(o.speed)} mm/min or faster is okay on ${fmt(o.mm)} mm.`).join('');
+        }
+
         // Why these numbers could cut through this board, or ''.
         deepWarning(n) {
             const wood = this.currentWood(), d = wood && wood.deep, mm = this.wood.mm;
-            if (!d || !n || !(n.power >= d.power) || mm > d.mm + 0.1) return '';
+            if (!d || !n || !(n.power >= d.power) || mm > d.mm + 0.1 || C.knownOk(wood, n, mm)) return '';
             const thin = C.safeWood(wood, mm) !== wood, slow = n.speed && n.speed < d.speed;
             return `Careful: ${fmt(d.power)}% and up almost cut through ${fmt(d.mm)} mm at the edges of your test.${thin
-                ? ` Your board is only ${fmt(mm)} mm, so it could go through.` : ''}${(n.passes || 1) > 1 || slow
+                ? ` Your board is only ${fmt(mm)} mm, so it could go through.` : ''}${this.okText(wood)}${(n.passes || 1) > 1 || slow
                 ? ` ${slow ? 'This is slower than anything you tested' : 'More than one pass goes deeper than your test'}.` : ''} Try it on scrap first.`;
         }
 
@@ -4213,10 +4290,12 @@
                 if (!obj.shades) obj.shades = S.blankShades(4);
             }
             this.setShades(obj, hit.shades);
+            // Older pictures where it was never chosen; a cleared box stays cleared.
+            if (obj.contrast === undefined) this.setContrast(obj, true);
             const guessed = hit.shades.filter(s => (this.woodColor({ ...s, passes: hit.passes }) || {}).estimated).length;
             this.calcNote = { shades: hit.shades, text: `${fast ? 'Fastest good-looking' : 'Most contrast'} on ${wood.name}: ${fmt(hit.shades[0].speed)} mm/min. ${guessed
                 ? `${guessed} of ${n} sections estimated between your burned squares.` : 'All from squares you burned.'}${hit.clear ? '' : ' These sections are close in colour: fewer would look clearer.'}${skipped
-                ? ` Left out ${fmt(wood.deep.power)}% and up: it almost cut through ${fmt(wood.deep.mm)} mm, and yours is ${fmt(this.wood.mm)} mm.` : ''} Test a small piece first.` };
+                ? `${this.okText(wood)} Left out ${this.okText(wood) ? 'the other settings from' : ''} ${fmt(wood.deep.power)}% and up: they almost cut through ${fmt(wood.deep.mm)} mm, and yours is ${fmt(this.wood.mm)} mm.`.replace('  ', ' ') : ''} Test a small piece first.` };
             this.updatePropertiesPanel();
         }
 
@@ -4706,8 +4785,8 @@
         // ---------- CROPPING BLANK EDGES ----------
 
         // Swaps an item for its cropped self as one undo step.
-        replaceCropped(obj, next) {
-            this.pushUndo({ type: 'crop', before: this.snapshotObject(obj), after: this.snapshotObject(next) });
+        replaceCropped(obj, next, note = 'Blank edges were cropped. Undo now if you want them back.') {
+            this.pushUndo({ type: 'crop', note, before: this.snapshotObject(obj), after: this.snapshotObject(next) });
             this.objects = this.objects.map(o => o === obj ? next : o);
             this.renderObjects();
             this.renderSelection();
@@ -4776,7 +4855,7 @@
             const b = getArtBounds(ctx.getImageData(0, 0, W, H));
             if (!b || (b.width === W && b.height === H)) return null;
             const next = { ...obj, ...this.cropPlace(obj, b.x / W, b.y / H, b.width / W, b.height / H), pxWidth: b.width, pxHeight: b.height };
-            for (const key of ['href', 'grayscaleHref', 'ditheredHref']) {
+            for (const key of ['href', 'grayscaleHref', 'contrastHref', 'ditheredHref', 'colorHref']) {
                 if (!obj[key]) continue;
                 const img = await load(obj[key]);
                 canvas.width = b.width;
@@ -5773,6 +5852,24 @@
     // Uploads are cropped by themselves when over a tenth of a side is blank.
     function lotsOfBlank(art, full) {
         return art.width < full.width * 0.9 || art.height < full.height * 0.9;
+    }
+
+    // Every copy of a picture the app burns or shows, from the colours on canvas:
+    // greys, greys with more contrast, dots, and the colours themselves (null for
+    // a picture without any), so the greys can be mixed again later.
+    function pictureCopies(canvas, pinks) {
+        const ctx = canvas.getContext('2d'), w = canvas.width, h = canvas.height;
+        const pixels = ctx.getImageData(0, 0, w, h);
+        const colorHref = S.hasColor(pixels.data) ? canvas.toDataURL('image/webp', 0.92) : null;
+        const save = image => { ctx.putImageData(image, 0, 0); return canvas.toDataURL('image/png'); };
+        S.toGrey(pixels.data, pinks);
+        const grayscaleHref = save(pixels);
+        const boosted = ctx.getImageData(0, 0, w, h);
+        S.boostContrast(boosted.data, w, h);
+        const contrastHref = save(boosted);
+        ditherImageData(pixels);
+        const ditheredHref = save(pixels);
+        return { href: ditheredHref, grayscaleHref, contrastHref, ditheredHref, colorHref };
     }
 
     function ditherImageData(imageData) {

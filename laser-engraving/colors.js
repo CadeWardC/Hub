@@ -254,15 +254,24 @@
                 .filter(s => s && HEX.test(s.color) && s.power > 0 && s.power <= 100 && s.speed > 0)
                 .map(s => ({ color: s.color, power: Number(s.power), speed: Number(s.speed), passes: Math.max(1, Math.round(s.passes) || 1) })),
             // Powers from this one up almost cut through a board mm thick.
-            ...(d && d.power > 0 && d.mm > 0 && d.speed > 0 ? { deep: { power: Number(d.power), mm: Number(d.mm), speed: Number(d.speed) } } : {})
+            ...(d && d.power > 0 && d.mm > 0 && d.speed > 0 ? { deep: { power: Number(d.power), mm: Number(d.mm), speed: Number(d.speed),
+                ok: (Array.isArray(d.ok) ? d.ok : []).filter(o => o && o.power > 0 && o.speed > 0 && o.mm > 0)
+                    .map(o => ({ power: Number(o.power), speed: Number(o.speed), mm: Number(o.mm) })) } } : {})
         };
+    }
+
+    // The result the user burned without trouble that also covers n on a board mm
+    // thick: no more power, no slower, no thinner, one pass. Undefined if none.
+    function knownOk(wood, n, mm) {
+        return ((wood.deep && wood.deep.ok) || []).find(o =>
+            mm >= o.mm && n.power <= o.power && n.speed >= o.speed && (n.passes || 1) === 1);
     }
 
     // The wood without the powers that almost cut through, when the board is
     // thinner than the tested one. The same wood when they are fine or unknown.
     function safeWood(wood, mm) {
         if (!wood || !wood.deep || !(mm > 0) || mm > wood.deep.mm - 0.1) return wood;
-        return { ...wood, swatches: wood.swatches.filter(s => s.power < wood.deep.power) };
+        return { ...wood, swatches: wood.swatches.filter(s => s.power < wood.deep.power || knownOk(wood, s, mm)) };
     }
 
     // ---------- Cutting suggestions ----------
@@ -298,7 +307,7 @@
 
     const api = {
         toLab, fromLab, predict, estimate, matchSections, projector, gridCells, readTest,
-        mergeSwatches, cleanWood, safeWood, suggestCut
+        mergeSwatches, cleanWood, safeWood, knownOk, suggestCut
     };
     if (typeof window !== 'undefined') window.LaserColors = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

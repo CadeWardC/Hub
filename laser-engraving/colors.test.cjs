@@ -125,10 +125,14 @@ test('the wood that comes with the site is usable', () => {
     const starter = require('./starter-wood.js'), clean = C.cleanWood(starter);
     assert.equal(clean.swatches.length, 80);
     assert.deepEqual(clean, { name: starter.name, base: starter.base, swatches: starter.swatches, deep: starter.deep });
-    // On a thinner board Calculate never uses the powers that almost came through.
+    // On a thinner board Calculate leaves out the powers that almost came through,
+    // but for what was burned on 2 mm without trouble: 90% at 2000 mm/min.
     for (const fast of [true, false]) for (let n = 2; n <= 8; n++) {
-        assert.ok(C.matchSections(C.safeWood(clean, 2), n, fast).shades.every(s => s.power < 70));
+        assert.ok(C.matchSections(C.safeWood(clean, 2), n, fast).shades.every(s => s.power < 70 || (s.power <= 90 && s.speed >= 2000)));
+        assert.ok(C.matchSections(C.safeWood(clean, 1.5), n, fast).shades.every(s => s.power < 70));
     }
+    assert.ok(C.knownOk(clean, { power: 90, speed: 2000 }, 2));
+    for (const n of [{ power: 91, speed: 2000 }, { power: 90, speed: 1900 }, { power: 90, speed: 2000, passes: 2 }]) assert.ok(!C.knownOk(clean, n, 2));
     for (const mm of [null, 3.175, 3.2, 6]) assert.equal(C.safeWood(clean, mm), clean);
     assert.ok(C.matchSections(clean, 4, true).shades[0].speed >= C.matchSections(clean, 4).shades[0].speed);
 });
