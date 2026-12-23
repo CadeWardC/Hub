@@ -124,6 +124,11 @@ test('uneven light is evened out by the bare wood around the grid', () => {
 test('the wood that comes with the site is usable', () => {
     const starter = require('./starter-wood.js'), clean = C.cleanWood(starter);
     assert.equal(clean.swatches.length, 80);
-    assert.deepEqual(clean, { name: starter.name, base: starter.base, swatches: starter.swatches });
+    assert.deepEqual(clean, { name: starter.name, base: starter.base, swatches: starter.swatches, deep: starter.deep });
+    // On a thinner board Calculate never uses the powers that almost came through.
+    for (const fast of [true, false]) for (let n = 2; n <= 8; n++) {
+        assert.ok(C.matchSections(C.safeWood(clean, 2), n, fast).shades.every(s => s.power < 70));
+    }
+    for (const mm of [null, 3.175, 3.2, 6]) assert.equal(C.safeWood(clean, mm), clean);
     assert.ok(C.matchSections(clean, 4, true).shades[0].speed >= C.matchSections(clean, 4).shades[0].speed);
 });

@@ -810,6 +810,10 @@
 
     // ---------- Splitting runs between positions ----------
 
+    // Laser-off mm beside a burned line, enough to be at full speed when it starts
+    // (at 500 mm/s2, a modest machine): 1 mm up to about 1900 mm/min, 10 at most.
+    const runUpLength = speed => Math.max(1, Math.min(10, (speed / 60) ** 2 / 1000));
+
     // Assigns every run to the position that will burn it. A run that fits
     // inside one position's work area (less the margins) is burned whole by the
     // position holding its middle, so cuts are not split at a seam. Longer runs
@@ -818,7 +822,7 @@
     function splitRuns(runs, plan, opts) {
         const mX = opts && opts.marginX != null ? opts.marginX : 5;
         const mY = opts && opts.marginY != null ? opts.marginY : 1.5;
-        const lead = Math.max(0, Math.min(1.5, mX - 0.5));
+        const leadFor = f => Math.max(0, Math.min(Math.max(1.5, runUpLength(f)), mX - 0.5));
         const tiles = plan.tiles;
         const out = tiles.map(() => []);
         const usable = tiles.map(t => ({ x: t.win.x + mX, y: t.win.y + mY, w: t.win.w - 2 * mX, h: t.win.h - 2 * mY }));
@@ -873,7 +877,7 @@
                 let cur = null;
                 const finish = () => {
                     if (!cur) return;
-                    const a = cur.segs[0], b = cur.segs[cur.segs.length - 1];
+                    const a = cur.segs[0], b = cur.segs[cur.segs.length - 1], lead = leadFor(a.f);
                     const la = Math.hypot(a.x1 - a.x0, a.y1 - a.y0), lb = Math.hypot(b.x1 - b.x0, b.y1 - b.y0);
                     if (lead > 0 && la > 1e-6) {
                         const c = clipTo({ x0: a.x0 - (a.x1 - a.x0) / la * lead, y0: a.y0 - (a.y1 - a.y0) / la * lead, x1: a.x0, y1: a.y0, s: 0, f: a.f }, safe[ti]);
@@ -1090,7 +1094,7 @@
 
     const api = {
         parseTransform, pathToSubpaths, parseSvgElement, parseSvgText, dropRepeatedAttributes, burnBounds, normColor, lengthToMM,
-        scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, planPlates, plateGrid, plateBoard, endPoints, splitRuns,
+        scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, planPlates, plateGrid, plateBoard, endPoints, splitRuns, runUpLength,
         toMachine, correction, circlePoints, unionBox, isLineRun, cutRunTest, alignPoints
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

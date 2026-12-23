@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const context = { window: {}, console, document: { addEventListener() {}, getElementById() { return null; } } };
+const context = { window: { LaserVector: require('./vector.js') }, console, document: { addEventListener() {}, getElementById() { return null; } } };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(__dirname + '/settings.js', 'utf8'), context);
 vm.runInContext(fs.readFileSync(__dirname + '/script.js', 'utf8').replace(
@@ -20,7 +20,7 @@ test('cut time follows perimeter, preset speed and passes; rotation preserves ti
 
 test('filled vector estimate matches exported scan distances', () => {
     for (const type of ['rect', 'ellipse']) {
-        const obj = { ...rect, type, mode: 'engrave', passes: 2, rotation: 37 };
+        const obj = { ...rect, type, x: 100, y: 100, mode: 'engrave', passes: 2, rotation: 37 };
         const lines = type === 'rect' ? app.generateRectMoves(obj) : app.generateEllipseMoves(obj);
         let x = 0, y = 0, distance = 0;
         for (const line of lines) {
@@ -35,7 +35,7 @@ test('filled vector estimate matches exported scan distances', () => {
 
 test('raster estimates follow export resolution and reject missing settings', () => {
     assert.equal(app.estimateObjectSeconds({ ...rect, type: 'image' }), null);
-    assert.equal(app.estimateObjectSeconds({ ...rect, type: 'text', fontSize: 10, text: 'Hello' }), 2160);
+    assert.equal(app.estimateObjectSeconds({ ...rect, type: 'text', fontSize: 10, text: 'Hello' }), 2304);
     assert.equal(app.estimateObjectSeconds({ ...rect, type: 'text', fontSize: 10, text: '' }), 0);
     for (const speed of [0, undefined, NaN, Infinity]) assert.equal(app.estimateObjectSeconds({ ...rect, speed }), null);
 });

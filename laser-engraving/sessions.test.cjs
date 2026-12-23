@@ -268,3 +268,25 @@ test('fast pictures get a longer laser-off run-up, still inside the bed', async 
     assert.ok(fast[0] < 44.6 && fast[0] > 44.3 && fast[1] > 55.7);
     assert.equal((await reach(2, 4500))[0], 0);
 });
+
+test('fills only burn at full speed: laser off while getting going, slowing down and moving on', () => {
+    const app = Object.create(CADApp.prototype);
+    app.bed = { x: 400, y: 400 };
+    const base = { x: 100, y: 100, width: 30, height: 2, mode: 'engrave', power: 100, speed: 4500, passes: 2 };
+    const layers = [{ color: '#000000', kind: 'fill', shapes: [{ rings: [[0, 0, 30, 0, 30, 2, 0, 2]], rule: 'nonzero' }] }];
+    const vector = { ...base, type: 'vector', natW: 30, natH: 2, layers, ops: [{ op: 'fill', power: 100, speed: 4500, passes: 1 }] };
+    for (const [obj, moves] of [[base, 'generateRectMoves'], [base, 'generateEllipseMoves'], [vector, 'generateVectorMoves']]) {
+        let x = 0, burned = 0, before = null;
+        const lines = app[moves](obj).filter(l => /^G[01] /.test(l));
+        lines.forEach((line, i) => {
+            const nx = Number(/ X(-?[\d.]+)/.exec(line)[1]), s = Number(/ S([\d.]+)/.exec(line)[1]);
+            if (s > 0) {
+                burned++;
+                const next = lines[i + 1], out = Number(/ X(-?[\d.]+)/.exec(next)[1]);
+                assert.ok(Math.abs(before) > 5.6 && Math.abs(out - nx) > 5.6 && / S0 /.test(next), moves);
+            }
+            before = nx - x; x = nx;
+        });
+        assert.ok(burned > 10, moves);
+    }
+});

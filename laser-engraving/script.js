@@ -104,7 +104,10 @@
 
     // Laser-off mm beside a burned line, enough to be at full speed when it starts
     // (at 500 mm/s2, a modest machine): 1 mm up to about 1900 mm/min, 10 at most.
-    const runUpLength = speed => Math.max(1, Math.min(10, (speed / 60) ** 2 / 1000));
+    const runUpLength = speed => window.LaserVector.runUpLength(speed);
+
+    // Gaps up to this long in a scan row are crossed without stopping.
+    const rowGap = speed => Math.max(3, 2 * runUpLength(speed));
 
     function loadWood() {
         const out = { list: [], current: 0, mm: null, watts: null };
@@ -119,6 +122,9 @@
         const starter = !out.starter && C && C.cleanWood(window.LaserStarterWood);
         if (starter && !out.list.some(w => w.name === starter.name)) out.list.push(starter);
         out.starter = true;
+        // Copies saved before the back of that test was looked at learn how deep it went.
+        const known = C && C.cleanWood(window.LaserStarterWood);
+        if (known) for (const w of out.list) if (!w.deep && JSON.stringify(w.swatches) === JSON.stringify(known.swatches)) w.deep = known.deep;
         return out;
     }
     const ROT_HANDLE_GAP = 24;   // screen px between the top edge and the rotate grip
@@ -1778,7 +1784,7 @@
                         `<button class="prop-mode-btn${current === v ? ' active' : ''}${v === 'through' ? ' through' : ''}" data-vop="${v}" data-vl="${i}">${t}</button>`).join('')}</div>
                     ${op.op === 'off' ? '' : `
                     ${this.numbersHTML(op, i)}
-                    ${op.op === 'fill' ? this.colorNoteHTML(i) : ''}
+                    ${op.op === 'fill' ? this.colorNoteHTML(i) + `<p class="cut-tip" data-deep-note="${i}" role="status" hidden></p>` : ''}
                     ${through ? this.cutSuggestionHTML(i) : ''}
                     ${this.presetSelectHTML([op.op === 'fill' ? 'engrave' : 'cut'], op.presetName, `data-vl="${i}" data-vk="preset"`)}
                     <div class="card-links">
@@ -1814,6 +1820,7 @@
                 <p class="panel-hint">Click a square to pick a colour from your wood. “est.” means the colour is estimated.</p>
                 <button class="btn-quiet" data-card-act="calc-fast">Calculate fast, good-looking settings</button>
                 <button class="btn-quiet" data-card-act="calc-best">Calculate most contrast</button>
+                ${this.wood.mm ? '' : '<p class="panel-hint">Enter your board thickness under Your wood, so Calculate can leave out powers that could cut through a thin board.</p>'}
                 ${this.calcNote && this.calcNote.shades === obj.shades ? `<p class="panel-hint calc-note" role="status">${escapeHtml(this.calcNote.text)}</p>` : ''}
                 ${n > 2 ? '<button class="btn-quiet" data-card-act="even">Space the middle ones evenly</button>' : ''}`;
         }
@@ -1999,6 +2006,7 @@
                         [['through', 'Cut through'], ['cut', 'Line only'], ...(shape ? [['engrave', 'Fill in']] : [])]) : ''}
                     ${obj.type === 'image' ? toggle('set-style', obj.engraveMode, [['dither', 'Dots'], ['grayscale', 'Smooth'], ['sections', 'Sections']]) + this.pictureStyleHTML(obj) : ''}
                     ${this.numbersHTML(obj, null, cut)}
+                    ${!cut && S.fillNumbers(obj) || S.usesSections(obj) ? '<p class="cut-tip" data-deep-note="0" role="status" hidden></p>' : ''}
                     ${!cut && S.fillNumbers(obj) ? this.colorNoteHTML(0) : ''}
                     ${S.isThrough(obj) ? this.cutSuggestionHTML(0) : ''}
                     ${cut ? '' : this.presetSelectHTML(obj.type === 'image' ? ['engrave'] : shape ? [obj.mode === 'engrave' ? 'engrave' : 'cut'] : ['cut', 'engrave'], obj.presetName, 'id="prop-preset"')}
@@ -3011,7 +3019,6 @@
         generateTextMoves(obj) {
             const lines = [];
             const pwrOn = Math.round(obj.power * 10);
-            const f = fmt(obj.speed);
             const passes = obj.passes || 1;
             const canvas = document.createElement('canvas');
             const ctx = canvas.getContext('2d');
@@ -3039,29 +3046,11 @@
             
             // Same local-frame scan as images: rows follow the text's own baseline
             // direction, so rotated text engraves along its own angle.
-            const rotated = !!normalizeAngle(obj.rotation || 0);
-            const emit = (cmd, lx, ly, suffix) => {
-                const p = this.mp(obj, lx, ly);
-                if (!rotated && cmd === 'G1') return `G1 X${fmt(p.x)}${suffix}`;
-                return `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${suffix}`;
-            };
-
             const startX = obj.x;
-            const startLY = obj.y;
 
             lines.push('G90'); // Absolute mode
 
-            let currentX = startX;
-            let currentY = startLY;
-
             for (let pass = 0; pass < passes; pass++) {
-                if (pass > 0) {
-                    lines.push(emit('G0', startX, startLY, ' S0'));
-                    currentX = startX;
-                    currentY = startLY;
-                }
-
-                let isFirstMove = true;
                 for (let r = 0; r < rows; r++) {
                     const lyRow = obj.y + r * stepY;
 
@@ -3088,27 +3077,13 @@
                         continue;
                     }
                     
-                    // Move to start of the row
-                    if (Math.abs(currentX - startX) > 0.01 || Math.abs(currentY - lyRow) > 0.01) {
-                        lines.push(emit('G0', startX, lyRow, ' S0'));
-                        currentX = startX;
-                        currentY = lyRow;
-                    }
-
+                    const spans = [];
                     let accumX = startX;
                     for (const g of groups) {
-                        const dx = g.count * stepX;
-                        accumX += dx;
-                        const s = g.on ? pwrOn : 0;
-                        if (isFirstMove) {
-                            lines.push(emit('G1', accumX, lyRow, ` S${s} F${f}`));
-                            isFirstMove = false;
-                        } else {
-                            lines.push(emit('G1', accumX, lyRow, ` S${s}`));
-                        }
+                        if (g.on) spans.push([accumX, accumX + g.count * stepX]);
+                        accumX += g.count * stepX;
                     }
-                    currentX = accumX;
-                    currentY = lyRow;
+                    for (const line of this.fillRow(obj, lyRow, spans, 1, obj.speed, pwrOn)) lines.push(line);
                 }
             }
             
@@ -3163,12 +3138,7 @@
                     const numRows = Math.max(1, Math.floor(obj.height / step));
                     for (let row = 0; row < numRows; row++) {
                         const ly = obj.y + row * step;
-                        const a = this.mp(obj, lx1, ly);
-                        const b = this.mp(obj, lx2, ly);
-                        const from = row % 2 === 0 ? a : b;
-                        const to = row % 2 === 0 ? b : a;
-                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)} S0`);
-                        lines.push(`G1 X${fmt(to.x)} Y${fmt(to.y)} S${pwrOn} F${f}`);
+                        lines.push(...this.fillRow(obj, ly, [[lx1, lx2]], row % 2 ? -1 : 1, obj.speed, pwrOn));
                     }
                 }
             }
@@ -3213,12 +3183,7 @@
                         const localY = -ry + row * step;
                         if (Math.abs(localY) > ry) continue;
                         const halfWidth = rx * Math.sqrt(Math.max(0, 1 - (localY * localY) / (ry * ry)));
-                        const a = this.mp(obj, cx - halfWidth, cy + localY);
-                        const b = this.mp(obj, cx + halfWidth, cy + localY);
-                        const from = row % 2 === 0 ? a : b;
-                        const to = row % 2 === 0 ? b : a;
-                        lines.push(`G0 X${fmt(from.x)} Y${fmt(from.y)} S0`);
-                        lines.push(`G1 X${fmt(to.x)} Y${fmt(to.y)} S${pwrOn} F${f}`);
+                        if (halfWidth > 0) lines.push(...this.fillRow(obj, cy + localY, [[cx - halfWidth, cx + halfWidth]], row % 2 ? -1 : 1, obj.speed, pwrOn));
                     }
                 }
             }
@@ -3239,6 +3204,27 @@
                 else if (delta < -1e-8) length = Math.min(length, -p[axis] / delta);
             }
             return x + direction * Math.max(0, length);
+        }
+
+        // One scan row of a fill. The head gets up to speed before it burns and
+        // slows down after, laser off: slowing down with the laser on is what
+        // burned the edges of the first shade test nearly through the board.
+        // spans: [left, right] in the item's own frame, left to right.
+        fillRow(obj, y, spans, dir, speed, power) {
+            const lead = runUpLength(speed), F = ` F${fmt(speed)}`, out = [];
+            const at = (cmd, x, rest) => {
+                const p = this.mp(obj, x, y);
+                return `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${rest}`;
+            };
+            const list = dir > 0 ? spans : spans.map(s => [s[1], s[0]]).reverse();
+            list.forEach(([a, b], k) => {
+                // Crossing a short gap at the same speed beats stopping twice.
+                const gap = k ? Math.abs(a - list[k - 1][1]) : Infinity;
+                if (gap > rowGap(speed)) out.push(at('G0', this.runUp(obj, a, y, -dir, lead), ' S0'));
+                out.push(at('G1', a, ` S0${F}`), at('G1', b, ` S${power}${F}`));
+                if (k === list.length - 1 || Math.abs(list[k + 1][0] - b) > rowGap(speed)) out.push(at('G1', this.runUp(obj, b, y, dir, lead), ` S0${F}`));
+            });
+            return out;
         }
 
         // Every row of a test is swept in one go: the power changes from square to
@@ -3471,7 +3457,7 @@
             }
             if (!Number.isFinite(obj.speed) || obj.speed <= 0 ||
                 !Number.isFinite(obj.power) || obj.power <= 0) return null;
-            const w = Math.abs(obj.width || 0), h = Math.abs(obj.height || 0);
+            const w = Math.abs(obj.width || 0), h = Math.abs(obj.height || 0), ends = 2 * runUpLength(obj.speed);
             let distance = 0;
             if (obj.type === 'polyline') {
                 const pts = obj.points || [];
@@ -3479,7 +3465,7 @@
                     distance += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
                 }
             } else if (obj.type === 'rect') {
-                distance = obj.mode === 'cut' ? 2 * (w + h) : w * Math.max(1, Math.floor(h / 0.1));
+                distance = obj.mode === 'cut' ? 2 * (w + h) : (w + ends) * Math.max(1, Math.floor(h / 0.1));
             } else if (obj.type === 'ellipse') {
                 const rx = w / 2, ry = h / 2;
                 if (obj.mode === 'cut') {
@@ -3491,7 +3477,8 @@
                 } else if (ry > 0) {
                     for (let row = 0; row < Math.max(1, Math.floor(h / 0.1)); row++) {
                         const y = -ry + row * 0.1;
-                        distance += 2 * rx * Math.sqrt(Math.max(0, 1 - y * y / (ry * ry)));
+                        const half = rx * Math.sqrt(Math.max(0, 1 - y * y / (ry * ry)));
+                        if (half > 0) distance += 2 * half + ends;
                     }
                 }
             } else if (obj.type === 'image') {
@@ -3499,7 +3486,7 @@
             } else if (obj.type === 'vector') {
                 return this.estimateVectorSeconds(obj);
             } else if (obj.type === 'text') {
-                distance = (obj.text || '').trim() ? w * (obj.font ? Math.ceil(h * 10) : Math.ceil(obj.fontSize * 12)) : 0;
+                distance = (obj.text || '').trim() ? (w + ends) * (obj.font ? Math.ceil(h * 10) : Math.ceil(obj.fontSize * 12)) : 0;
             } else return null;
             const seconds = distance / obj.speed * 60 * Math.max(1, Math.ceil(obj.passes || 1));
             return Number.isFinite(seconds) ? seconds : null;
@@ -4100,10 +4087,25 @@
                 <button class="link-btn" data-card-act="pick-color" data-vl="${i}">Pick a wood colour</button></div>`;
         }
 
+        // Why these numbers could cut through this board, or ''.
+        deepWarning(n) {
+            const wood = this.currentWood(), d = wood && wood.deep, mm = this.wood.mm;
+            if (!d || !n || !(n.power >= d.power) || mm > d.mm + 0.1) return '';
+            const thin = C.safeWood(wood, mm) !== wood, slow = n.speed && n.speed < d.speed;
+            return `Careful: ${fmt(d.power)}% and up almost cut through ${fmt(d.mm)} mm at the edges of your test.${thin
+                ? ` Your board is only ${fmt(mm)} mm, so it could go through.` : ''}${(n.passes || 1) > 1 || slow
+                ? ` ${slow ? 'This is slower than anything you tested' : 'More than one pass goes deeper than your test'}.` : ''} Try it on scrap first.`;
+        }
+
         // Kept in step while the user types.
         updateColorNotes() {
             const obj = this.objects.find(o => o.id === this.selectedId), wood = this.currentWood();
             if (!obj) return;
+            this.dom.panelBody.querySelectorAll('[data-deep-note]').forEach(el => {
+                const list = S.usesSections(obj) ? obj.shades.map((_, i) => i) : [Number(el.dataset.deepNote)];
+                el.textContent = list.map(i => this.deepWarning(this.colorSource(obj, i))).sort((a, b) => b.length - a.length)[0] || '';
+                el.hidden = !el.textContent;
+            });
             this.dom.panelBody.querySelectorAll('[data-color-chip]').forEach(chip => {
                 const n = this.colorSource(obj, Number(chip.dataset.colorChip));
                 const hit = n && this.woodColor(n);
@@ -4197,7 +4199,8 @@
         // that still look good, or the most contrast whatever the time.
         matchWood(obj, fast) {
             const wood = this.currentWood(), n = S.usesSections(obj) ? obj.shades.length : 4;
-            const hit = C.matchSections(wood, n, fast);
+            const safe = C.safeWood(wood, this.wood.mm), skipped = safe !== wood;
+            const hit = C.matchSections(safe, n, fast);
             if (!hit) {
                 alert('This needs the colours of your wood first. Burn a shade test, then read a photo of it under Wood colours.');
                 this.openColors();
@@ -4212,7 +4215,8 @@
             this.setShades(obj, hit.shades);
             const guessed = hit.shades.filter(s => (this.woodColor({ ...s, passes: hit.passes }) || {}).estimated).length;
             this.calcNote = { shades: hit.shades, text: `${fast ? 'Fastest good-looking' : 'Most contrast'} on ${wood.name}: ${fmt(hit.shades[0].speed)} mm/min. ${guessed
-                ? `${guessed} of ${n} sections estimated between your burned squares.` : 'All from squares you burned.'}${hit.clear ? '' : ' These sections are close in colour: fewer would look clearer.'} Test a small piece first.` };
+                ? `${guessed} of ${n} sections estimated between your burned squares.` : 'All from squares you burned.'}${hit.clear ? '' : ' These sections are close in colour: fewer would look clearer.'}${skipped
+                ? ` Left out ${fmt(wood.deep.power)}% and up: it almost cut through ${fmt(wood.deep.mm)} mm, and yours is ${fmt(this.wood.mm)} mm.` : ''} Test a small piece first.` };
             this.updatePropertiesPanel();
         }
 
@@ -4949,7 +4953,6 @@
             const local = (px, py) => [obj.x + px * sx, obj.y + py * sy];
             const P = (lx, ly) => this.mp(obj, lx, ly);
             const g = (cmd, p, rest) => `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${rest || ''}`;
-            const inBed = p => p.x >= -1e-6 && p.y >= -1e-6 && p.x <= this.bed.x + 1e-6 && p.y <= this.bed.y + 1e-6;
             for (const i of this.vectorOrder(obj)) {
                 const L = obj.layers[i], op = obj.ops[i];
                 const S = Math.round(op.power * 10), F = fmt(op.speed);
@@ -4959,26 +4962,7 @@
                     const rows = V.scanFill(L.shapes, local, op.interval || 0.1);
                     for (let pass = 0; pass < passes; pass++) {
                         rows.forEach((row, ri) => {
-                            const fwd = ri % 2 === 0, dir = fwd ? 1 : -1;
-                            const spans = fwd ? row.spans : row.spans.map(s => [s[1], s[0]]).reverse();
-                            for (let k = 0; k < spans.length;) {
-                                let j = k;
-                                while (j + 1 < spans.length && Math.abs(spans[j + 1][0] - spans[j][1]) <= 3) j++;
-                                const a = spans[k][0], b = spans[j][1];
-                                const leadIn = P(a - dir, row.y), leadOut = P(b + dir, row.y);
-                                if (inBed(leadIn)) {
-                                    lines.push(g('G0', leadIn, ' S0'));
-                                    lines.push(g('G1', P(a, row.y), ` S0 F${F}`));
-                                } else {
-                                    lines.push(g('G0', P(a, row.y), ' S0'));
-                                }
-                                for (let m = k; m <= j; m++) {
-                                    if (m > k) lines.push(g('G1', P(spans[m][0], row.y), ` S0 F${F}`));
-                                    lines.push(g('G1', P(spans[m][1], row.y), ` S${S} F${F}`));
-                                }
-                                if (inBed(leadOut)) lines.push(g('G1', leadOut, ` S0 F${F}`));
-                                k = j + 1;
-                            }
+                            lines.push(...this.fillRow(obj, row.y, row.spans, ri % 2 ? -1 : 1, op.speed, S));
                         });
                     }
                 } else {
@@ -5009,10 +4993,10 @@
                 let dist = 0;
                 if (op.op === 'fill') {
                     for (const row of V.scanFill(L.shapes, local, op.interval || 0.1)) {
-                        // Mirrors generateVectorMoves: gaps over 3 mm are rapid moves, each run adds 2 mm of run-up.
+                        // Mirrors generateVectorMoves: long gaps are rapid moves, each run adds its run-ups.
                         row.spans.forEach((sp, k) => {
                             const gap = k ? sp[0] - row.spans[k - 1][1] : Infinity;
-                            dist += sp[1] - sp[0] + (gap > 3 ? 2 : gap);
+                            dist += sp[1] - sp[0] + (gap > rowGap(op.speed) ? 2 * runUpLength(op.speed) : gap);
                         });
                     }
                 } else {

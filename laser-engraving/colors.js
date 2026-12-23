@@ -246,13 +246,23 @@
     // A wood from storage or a project file, or null when it is not usable.
     function cleanWood(w) {
         if (!w || typeof w.name !== 'string' || !w.name.trim()) return null;
+        const d = w.deep;
         return {
             name: w.name.trim().slice(0, 60),
             base: HEX.test(w.base) ? w.base : '#efe2c8',
             swatches: (Array.isArray(w.swatches) ? w.swatches : [])
                 .filter(s => s && HEX.test(s.color) && s.power > 0 && s.power <= 100 && s.speed > 0)
-                .map(s => ({ color: s.color, power: Number(s.power), speed: Number(s.speed), passes: Math.max(1, Math.round(s.passes) || 1) }))
+                .map(s => ({ color: s.color, power: Number(s.power), speed: Number(s.speed), passes: Math.max(1, Math.round(s.passes) || 1) })),
+            // Powers from this one up almost cut through a board mm thick.
+            ...(d && d.power > 0 && d.mm > 0 && d.speed > 0 ? { deep: { power: Number(d.power), mm: Number(d.mm), speed: Number(d.speed) } } : {})
         };
+    }
+
+    // The wood without the powers that almost cut through, when the board is
+    // thinner than the tested one. The same wood when they are fine or unknown.
+    function safeWood(wood, mm) {
+        if (!wood || !wood.deep || !(mm > 0) || mm > wood.deep.mm - 0.1) return wood;
+        return { ...wood, swatches: wood.swatches.filter(s => s.power < wood.deep.power) };
     }
 
     // ---------- Cutting suggestions ----------
@@ -288,7 +298,7 @@
 
     const api = {
         toLab, fromLab, predict, estimate, matchSections, projector, gridCells, readTest,
-        mergeSwatches, cleanWood, suggestCut
+        mergeSwatches, cleanWood, safeWood, suggestCut
     };
     if (typeof window !== 'undefined') window.LaserColors = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
