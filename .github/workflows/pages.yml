@@ -30,7 +30,7 @@ jobs:
           mkdir -p _site
           cp index.html script.js styles.css _site/
           # Copy whichever projects are in the repo; a missing one is skipped, not fatal.
-          for project in ManDayRin TaskSchedule conversions hollowkeep laser-engraving md2pdf paypers smolov; do
+          for project in ManDayRin TaskSchedule conversions embroidery hollowkeep laser-engraving md2pdf paypers smolov; do
             if [ -d "$project" ]; then cp -R "$project" "_site/$project"; else echo "Skipping $project (not in repo)"; fi
           done
           if [ -f StoryTime/build_stories.py ]; then

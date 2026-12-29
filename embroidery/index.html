@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Embroidery</title>
+    <meta name="description" content="Turn pictures and fonts into embroidery, watch it sew, and save a .vp3 for your machine.">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='14' fill='none' stroke='%23b3263f' stroke-width='3'/><path d='M9 21l3-10 4 10 4-10 3 10' fill='none' stroke='%23b3263f' stroke-width='3'/></svg>">
+    <link rel="stylesheet" href="styles.css?v=1">
+</head>
+<body>
+    <header class="top">
+        <a href="../index.html" class="hub-link">← Hub</a>
+        <h1>Embroidery</h1>
+        <input id="project-name" aria-label="Design name" value="Untitled" maxlength="60" spellcheck="false">
+        <div class="top-actions">
+            <button id="undo" title="Undo (Ctrl+Z)">Undo</button>
+            <button id="redo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+            <button id="new">New</button>
+            <button id="open" title="Open a saved project">Open</button>
+            <button id="save" title="Save the project so you can edit it later">Save</button>
+        </div>
+    </header>
+
+    <main class="work">
+        <aside class="panel">
+            <section>
+                <h2>1. Add</h2>
+                <div class="row2">
+                    <button class="big" id="add-picture">Picture</button>
+                    <button class="big" id="add-text">Text</button>
+                </div>
+                <button class="link" id="watch">Watch a .vp3 file sew</button>
+            </section>
+
+            <section id="step-adjust" hidden>
+                <h2>2. Adjust</h2>
+                <p class="hint">Sewn from top to bottom. Pick one to change it.</p>
+                <div id="items"></div>
+                <div id="settings"></div>
+            </section>
+
+            <section id="step-export">
+                <h2><span id="export-no">2</span>. Save for your machine</h2>
+                <label class="field"><span>Hoop</span><select id="hoop"></select></label>
+                <div id="hoop-custom" class="row2" hidden>
+                    <label class="field"><span>Width, mm</span><input type="number" id="hoop-w" min="20" max="400" step="1"></label>
+                    <label class="field"><span>Height, mm</span><input type="number" id="hoop-h" min="20" max="400" step="1"></label>
+                </div>
+                <label class="field"><span>Cut the thread on gaps over</span><span class="unit"><input type="number" id="trim-over" min="0" max="20" step="0.5"> mm</span></label>
+                <dl id="stats"></dl>
+                <ul id="checks"></ul>
+                <button class="primary" id="export" disabled>Download .vp3</button>
+                <p class="hint">Copy the file to a USB stick for your Designer Epic 2.</p>
+            </section>
+        </aside>
+
+        <div class="stage-wrap">
+            <div class="stage" id="stage">
+                <canvas id="thread"></canvas>
+                <canvas id="over"></canvas>
+                <div class="stage-tools">
+                    <button id="zoom-in" title="Zoom in" aria-label="Zoom in">+</button>
+                    <button id="zoom-out" title="Zoom out" aria-label="Zoom out">−</button>
+                    <button id="zoom-fit" title="Show the whole hoop">Fit</button>
+                    <label title="Fabric colour"><input type="color" id="fabric" aria-label="Fabric colour"></label>
+                </div>
+                <div id="empty">
+                    <strong>Add a picture or some text to start.</strong>
+                    <span>You can also drop a picture or a font file here.</span>
+                </div>
+                <div id="busy" hidden><span id="busy-text">Making stitches</span></div>
+                <div id="viewing" hidden><span></span> <button id="viewing-close">Back to my design</button></div>
+            </div>
+            <div class="sim" id="sim">
+                <div class="sim-buttons">
+                    <button id="sim-prev" title="Previous colour" aria-label="Previous colour">⏮</button>
+                    <button id="sim-back" title="One stitch back" aria-label="One stitch back">−1</button>
+                    <button id="sim-play" class="play" title="Play or pause (Space)">Play</button>
+                    <button id="sim-next" title="One stitch forward" aria-label="One stitch forward">+1</button>
+                    <button id="sim-skip" title="Next colour" aria-label="Next colour">⏭</button>
+                </div>
+                <div class="sim-track">
+                    <div id="sim-colors" aria-hidden="true"></div>
+                    <input type="range" id="sim-pos" min="0" max="0" value="0" aria-label="Stitch">
+                    <div class="sim-text"><span id="sim-now"></span><span id="sim-time"></span></div>
+                </div>
+                <div class="sim-options">
+                    <label>Speed <select id="sim-speed">
+                        <option value="1">Real</option><option value="5">5×</option><option value="20" selected>20×</option><option value="60">60×</option><option value="200">200×</option>
+                    </select></label>
+                    <label>Machine <span class="unit"><input type="number" id="spm" min="100" max="1200" step="50"> st/min</span></label>
+                    <label class="check"><input type="checkbox" id="show-jumps"> Jumps</label>
+                    <label class="check"><input type="checkbox" id="show-holes"> Needle points</label>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <dialog id="font-dialog">
+        <div class="dlg-head"><h2>Choose a font</h2><button id="font-close" aria-label="Close">✕</button></div>
+        <div class="tabs" role="tablist">
+            <button role="tab" data-tab="online">Online</button>
+            <button role="tab" data-tab="local">On this computer</button>
+            <button role="tab" data-tab="file">From a file</button>
+        </div>
+        <div class="font-filter">
+            <input type="search" id="font-search" placeholder="Search by name" aria-label="Search fonts by name">
+            <select id="font-kind" aria-label="Kind of font">
+                <option value="">All kinds</option><option value="h">Handwriting</option><option value="d">Display</option><option value="r">Serif</option><option value="s">Sans serif</option><option value="m">Typewriter</option>
+            </select>
+        </div>
+        <div id="font-message"></div>
+        <div id="font-list" tabindex="-1"></div>
+    </dialog>
+    <div id="toast" role="status" aria-live="polite"></div>
+
+    <input type="file" id="pick-picture" accept="image/*,.svg" hidden>
+    <input type="file" id="pick-font" accept=".ttf,.otf,.ttc,.woff,.woff2,.zip" multiple hidden>
+    <input type="file" id="pick-project" accept=".stitch,application/json" hidden>
+    <input type="file" id="pick-vp3" accept=".vp3" hidden>
+
+    <script src="vendor/opentype.min.js"></script>
+    <script src="engine.js?v=1"></script>
+    <script src="trace.js?v=1"></script>
+    <script src="vp3.js?v=1"></script>
+    <script src="font-list.js?v=1"></script>
+    <script src="fonts.js?v=1"></script>
+    <script src="app.js?v=1"></script>
+</body>
+</html>
