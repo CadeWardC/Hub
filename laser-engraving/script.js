@@ -330,8 +330,11 @@
         } catch (_e) {}
         return { ...BOARD_DEFAULTS };
     }
-    // Every exported job first traces the box around what it will burn at this
-    // power, so the bounds can be checked on the wood.
+    // The user's laser circles the bounds by itself before a job until its button
+    // is pressed. For lasers that don't, a switch under Export makes files first
+    // trace the box around what they burn, once, at this power.
+    const FILE_FRAME_KEY = 'laserEngraving_fileFrame';
+    const fileFrame = () => { try { return localStorage.getItem(FILE_FRAME_KEY) === '1'; } catch (_e) { return false; } };
     const FRAME_POWER = 2, FRAME_SPEED = 1500;
     function frameMoves(b, pt = (x, y) => `X${fmt(x)} Y${fmt(y)}`) {
         const go = ` S${FRAME_POWER * 10} F${FRAME_SPEED}`;
@@ -345,6 +348,16 @@
         if (!b) return [];
         return ['G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', ...frameMoves(b),
             "; Press the laser's button to start, or stop the job if the box is in the wrong place.", 'M5', 'S0', 'M0', ''];
+    }
+    const boundsLine = body => {
+        const b = window.LaserVector.burnBounds(body);
+        return b ? [`; Bounds: X${fmt(b.x1)} Y${fmt(b.y1)} to X${fmt(b.x2)} Y${fmt(b.y2)}`] : [];
+    };
+    // Items joined into one job: the laser mode goes on once at the start and off
+    // once at the end, with power 0 between items. Pauses (M5, M0, M3) stay.
+    function joinItems(lines) {
+        return lines.map((l, i) => l === 'M5' && lines[i + 1] !== 'M0' ? 'S0'
+            : l === 'M3 S0' && lines[i - 1] !== 'M0' ? 'S0' : l).filter((l, i, all) => l !== 'S0' || all[i - 1] !== 'S0');
     }
     function saveBoardJob(job) {
         try { localStorage.setItem(BOARD_KEY, JSON.stringify(job)); } catch (_e) {}
@@ -589,6 +602,11 @@
             this.on(document.getElementById('add-shade-test'), 'click', () => this.addShadeTest());
 
             // Upload image
+            const frameBox = document.getElementById('file-frame');
+            frameBox.checked = fileFrame();
+            this.on(frameBox, 'change', () => {
+                try { localStorage.setItem(FILE_FRAME_KEY, frameBox.checked ? '1' : '0'); } catch (_e) {}
+            });
             this.on(document.getElementById('tool-upload'), 'click', () => {
                 this.dom.imageInput.click();
             });
@@ -2905,7 +2923,7 @@
                     '; Coordinates refer to the full image; other layers are not included.',
                     'M5', 'G21', 'G90', 'G17', 'G40', 'G54',
                     `; Work Area: ${fmt(this.bed.x)}mm x ${fmt(this.bed.y)}mm`,
-                    ...framePreview(body), body, 'M5', 'M9', 'G0 X0 Y0'
+                    ...(fileFrame() ? framePreview(body) : []), body, 'M5', 'M9', 'G0 X0 Y0'
                 ].join('\n');
                 const base = (obj.name || 'image').replace(/[^a-z0-9_-]+/gi, '-');
                 this.downloadGC(content, `${base}-session-${session}.gc`);
@@ -2934,7 +2952,8 @@
             if (ready.length) await this.saveGC(await this.jobGcode(ready), 'engrave.gc');
         }
 
-        // One complete file: header, bounding box preview, then every item.
+        // One complete file that runs as a single job: one header, one bounds line,
+        // laser and air on once, then every item in order.
         async jobGcode(validObjects) {
             dlog('export', `${validObjects.length} of ${this.objects.length} objects will burn`, validObjects.map(o => ({ name: o.name, power: o.power, speed: o.speed })));
             let gc = [];
@@ -2948,18 +2967,23 @@
             gc.push('');
             const bodies = [];
             for (const obj of validObjects) {
-                const body = await this.objectToGC(obj);
+                const body = [...this.itemComments(obj), ...await this.generateObjectMoves(obj)];
                 const b = this.getBounds(obj);
-                dlog('export', `"${obj.name}" (${obj.type}, ${obj.mode}, ${fmt(obj.rotation || 0)}°) -> ${body.split('\n').length} lines`,
+                dlog('export', `"${obj.name}" (${obj.type}, ${obj.mode}, ${fmt(obj.rotation || 0)}°) -> ${body.length} lines`,
                     { machineBounds: `X${fmt(b.x1)}..${fmt(b.x2)} Y${fmt(b.y1)}..${fmt(b.y2)}` });
                 if (b.x1 < -0.001 || b.y1 < -0.001 || b.x2 > this.bed.x + 0.001 || b.y2 > this.bed.y + 0.001) {
                     dwarn('export', `"${obj.name}" extends outside the ${this.bed.x}x${this.bed.y}mm bed`,
                         { x1: fmt(b.x1), y1: fmt(b.y1), x2: fmt(b.x2), y2: fmt(b.y2) });
                 }
-                bodies.push(body);
+                for (const line of body) bodies.push(line);
+                bodies.push('S0'); // Off before travelling to the next item.
             }
-            gc.push(...framePreview(bodies.join('\n')), ...bodies);
-            gc.push('M5');
+            const moves = joinItems(bodies).join('\n'), job = `M3 S0\n${moves}`;
+            gc.push(...boundsLine(job));
+            if (fileFrame()) gc.push(...framePreview(job));
+            gc.push('G00 G17 G40 G21 G54', 'G90', '; Constant Laser Power Mode', 'S0', 'M3', '; Air assist / laser power relay on', 'M8');
+            gc.push(moves);
+            gc.push('M5', 'M9');
             gc.push('G0 X0 Y0');
             dlog('export', `G-code ready: ${gc.length} blocks`);
             return gc.join('\n');
@@ -3025,9 +3049,8 @@
             };
         }
 
-        async objectToGC(obj, imageRange) {
+        itemComments(obj) {
             const lines = [];
-            const bounds = this.getBounds(obj);
             const modeLabel = obj.mode === 'engrave' ? 'Engrave' : 'Cut';
             const top = S.peak(obj), cut = S.usesSections(obj);
             lines.push(`; --- Layer: ${obj.name} (${obj.type}) ---`);
@@ -3036,6 +3059,12 @@
             lines.push(`; Mode: ${modeLabel}`);
             if (obj.presetName && !cut) lines.push(`; Preset: ${obj.presetName}`);
             if ((obj.passes || 1) > 1) lines.push(`; Passes: ${obj.passes || 1}`);
+            return lines;
+        }
+
+        // One item as a block of its own, for the two-session files.
+        async objectToGC(obj, imageRange) {
+            const lines = this.itemComments(obj), bounds = this.getBounds(obj), top = S.peak(obj);
             lines.push(`; Bounds: X${fmt(bounds.x1)} Y${fmt(bounds.y1)} to X${fmt(bounds.x2)} Y${fmt(bounds.y2)}`);
             lines.push('G00 G17 G40 G21 G54');
             lines.push('G90');
@@ -5379,11 +5408,11 @@
                         <li>Plate 1: place the laser and focus. Run its 4 ends alignment: the laser goes to the four outermost points of that plate's work, marks a faint cross and waits at each. Check the spot, then press the laser's button to go to the next. If one is off the wood, move the laser and run it again.</li>
                         <li>Run plate 1's G-code.</li>
                         <li>Move the laser to the next plate. Run its seam alignment and nudge the laser until the crosses sit where the last cuts ended, then run its 4 ends alignment to check the rest of the plate.</li>
-                        <li>Run the plate's G-code. It visits the seam points again, then traces the bounding box and the cuts faintly before burning. Repeat for every plate in order, with the same settings and focus height.</li>` : `
+                        <li>Run the plate's G-code. It visits the seam points again, then traces the cuts faintly before burning. Repeat for every plate in order, with the same settings and focus height.</li>` : `
                         <li>Clamp the wood flat so it can't move during the job. If you move the wood instead of the laser, the wood moves; the laser must not.</li>
                         <li>Position 1: place the laser as shown, focus, run its file. It burns its part and cuts the holes for position 2.</li>
                         <li>Move the laser to the next position. Run that position's alignment check: it goes to 4 points, two where the last position's cuts ended and two more (the holes, or a bit further back along those cuts), and marks a faint cross at each.${j.pause ? " It waits at each point until you press the laser's button." : ''} Nudge the laser until every cross sits on its point (or enter the measured hole positions, which corrects the file instead).</li>
-                        <li>Run the position's G-code. It visits the same points, then traces the bounding box at 2% power and the shape it will cut with the faint check beam${j.pause ? ' and waits for the button again: press it to engrave and cut, or stop the job if the preview is in the wrong place' : ''}. Repeat for every position in order.</li>
+                        <li>Run the position's G-code. It visits the same points, then traces the shape it will cut with the faint check beam${j.pause ? ' and waits for the button again: press it to engrave and cut, or stop the job if the preview is in the wrong place' : ''}. Repeat for every position in order.</li>
                         <li>Seams are where positions meet. Keep the same settings and focus height for every position.</li>
                         <li>The 4 ends alignment works at every position: it goes to the four outermost points of that position's work and waits at each until you press the laser's button.</li>`}
                     </ol>
@@ -5595,7 +5624,7 @@
                 tile.alignHoles.length ? `; Line up on holes ${tile.alignHoles.map(h => h.label).join(' and ')} before running this file` : (tile.n === 1 ? '; First position' : (plan.plates ? '; Line up on the ends of the last cuts before running this file' : '; No alignment holes: place the work area by the front-left corner given above')),
                 'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8'];
             if (points.length) out.push(...this.boardPointMoves(points, w));
-            const preview = [...this.boardFrameMoves(mine, tile, w), ...this.boardOutlineMoves(mine, split, w)];
+            const preview = [...(fileFrame() ? this.boardFrameMoves(mine, tile, w) : []), ...this.boardOutlineMoves(mine, split, w)];
             out.push(...preview);
             if (preview.length && j.pause) out.push("; Preview done. Press the laser's button to engrave and cut, or stop the job if it is in the wrong place.", 'M5', 'M0', 'M3');
             if (tile.cutHoles.length) {

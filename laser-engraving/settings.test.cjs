@@ -219,3 +219,28 @@ test('making pinks lighter lifts a tongue above golden fur and keeps greys', () 
     assert.equal(S.hasColor(new Uint8ClampedArray(400).fill(120)), false);
     assert.equal(S.hasColor(new Uint8ClampedArray([...tongue, 255])), true);
 });
+
+test('several items export as one job that circles nothing and switches the laser on once', async () => {
+    const app = Object.create(CADApp.prototype), files = [];
+    const box = (id, x, more) => ({ id, name: 'B' + id, type: 'rect', x, y: 5, width: 10, height: 10, passes: 1, ...more });
+    Object.assign(app, { bed: { x: 100, y: 100 }, board: null, dom: {}, selectedId: null, focusNumbers() {}, downloadGC: t => files.push(t),
+        objects: [box(1, 5, { mode: 'engrave', power: 20, speed: 900 }), box(2, 40, { mode: 'engrave', power: 30, speed: 800 }), box(3, 70, { mode: 'cut', power: 90, speed: 300 })] });
+    await app.exportGC();
+    const lines = files[0].split('\n'), count = re => lines.filter(l => re.test(l)).length;
+    for (const re of [/^M3\b/, /^M5\b/, /^M8\b/, /^M9\b/, /^; Bounds:/]) assert.equal(count(re), 1, String(re));
+    assert.equal(count(/^M0\b|Bounding box/), 0);
+    assert.equal(count(/^; --- Layer/), 3);
+    assert.match(files[0], /; Bounds: X5 Y85 to X80 Y95/);
+    // Also when an item switches the laser off itself, as pictures and text do.
+    const own = app.generateObjectMoves;
+    app.generateObjectMoves = async o => [...await own.call(app, o), 'M5'];
+    await app.exportGC();
+    delete app.generateObjectMoves;
+    assert.equal(files.pop(), files[0]);
+    // Power is off at the end of each item, before the travel to the next.
+    lines.forEach((l, i) => { if (i && /^; --- Layer/.test(l) && !/^M8/.test(lines[i - 1])) assert.equal(lines[i - 1], 'S0'); });
+    context.localStorage = { getItem: () => '1' };
+    try { await app.exportGC(); } finally { delete context.localStorage; }
+    assert.equal(files[1].split('Bounding box preview').length, 2);
+    assert.equal(files[1].split('\nM0\n').length, 2);
+});

@@ -245,10 +245,14 @@ test('session download is a standalone file for the selected image with power cl
     let saved;
     app.downloadGC = (content, name) => { saved = { content, name }; };
     await app.exportImageSession(2, button);
+    // The laser circles the bounds itself, so the file doesn't.
+    assert.doesNotMatch(saved.content, /Bounding box preview|M0\n/);
+    context.localStorage = { getItem: () => '1' };
+    try { await app.exportImageSession(2, button); } finally { delete context.localStorage; }
     assert.equal(saved.name, 'Tiger-session-2.gc');
     assert.match(saved.content, /Scan rows 4-7 of 7/);
     assert.ok(saved.content.indexOf('S0') < saved.content.indexOf('M3'));
-    // The 2% bounding box comes first and waits for the button.
+    // Switched on, the 2% bounding box comes first and waits for the button.
     assert.match(saved.content, /Bounding box preview at 2%[\s\S]*?S20 F1500[\s\S]*?M5\nS0\nM0\n[\s\S]*?S\d+ F1500/);
     assert.match(saved.content, /M5\nM9\nG0 X0 Y0$/);
     assert.equal(button.disabled, false);
