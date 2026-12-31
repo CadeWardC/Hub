@@ -185,6 +185,10 @@
         return { from: 10, to: 100, steps: 10, slow: 2000, fast: 6000, rows: 3, passes: 1, patch: 8 };
     }
 
+    // A line test: outlined squares from a faint line to a deep cut. Always this
+    // wide range, as one item's numbers say little about where cutting starts.
+    const lineTestDefaults = () => ({ lines: true, from: 10, to: 100, steps: 10, slow: 300, fast: 1500, rows: 5, passes: 1, patch: 8, source: '' });
+
     // Highest power and speed an item uses, for labels and G-code comments.
     function peak(obj) {
         if (usesSections(obj)) return { power: strongest(obj.shades).power, speed: Math.max(...obj.shades.map(s => s.power > 0 ? s.speed : 0)) };
@@ -240,7 +244,7 @@
 
     const api = {
         isSet, blankOp, switchOp, isThrough, needs, state, clearOldGuesses,
-        usesSections, blankShades, upgradeShades, shadeIndex, toGrey, hasColor, boostContrast, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, peak
+        usesSections, blankShades, upgradeShades, shadeIndex, toGrey, hasColor, boostContrast, resizeShades, evenShades, testGrid, fillNumbers, testDefaults, lineTestDefaults, peak
     };
     if (typeof window !== 'undefined') window.LaserSettings = api;
     if (typeof module !== 'undefined' && module.exports) module.exports = api;

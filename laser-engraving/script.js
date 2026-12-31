@@ -106,6 +106,16 @@
     // (at 500 mm/s2, a modest machine): 1 mm up to about 1900 mm/min, 10 at most.
     const runUpLength = speed => window.LaserVector.runUpLength(speed);
 
+    // A test runs further past its squares: 5 mm at least and half as much again
+    // as above, for machines that stop more slowly.
+    const testRunUp = speed => Math.max(5, 1.5 * (speed / 60) ** 2 / 1000);
+
+    // A line test (outlined squares) is a shadetest with test.lines set.
+    const isLineTest = o => o.type === 'shadetest' && !!o.test && !!o.test.lines;
+    const testName = o => isLineTest(o) ? 'line test' : 'shade test';
+    // Space between the squares; outlined ones may come loose, so they get more.
+    const testGap = t => t.lines ? 2 : 1;
+
     // Gaps up to this long in a scan row are crossed without stopping.
     const rowGap = speed => Math.max(3, 2 * runUpLength(speed));
 
@@ -600,6 +610,7 @@
             });
 
             this.on(document.getElementById('add-shade-test'), 'click', () => this.addShadeTest());
+            this.on(document.getElementById('add-line-test'), 'click', () => this.addLineTest());
 
             // Upload image
             const frameBox = document.getElementById('file-frame');
@@ -1482,7 +1493,7 @@
 
         addObject(props, skipUndo) {
             const typeLabel = { rect: 'Box', ellipse: 'Circle', image: 'Image', text: 'Text', polyline: 'Polyline', vector: 'SVG', shadetest: 'Shade test' };
-            const base = typeLabel[props.type] || 'Object';
+            const base = isLineTest(props) ? 'Line test' : typeLabel[props.type] || 'Object';
             let count = 1;
             while (this.objects.some(o => o.name === base + ' ' + count)) count++;
             const obj = { ...props, id: this.nextId++, mode: props.mode || this.mode, name: props.name || (base + ' ' + count), visible: true,
@@ -1600,7 +1611,7 @@
 
         objTypeLabel(obj) {
             const typeLabels = { image: 'Image', ellipse: 'Circle', rect: 'Box', text: 'Text', polyline: 'Polyline', vector: 'SVG drawing', shadetest: 'Shade test' };
-            return typeLabels[obj.type] || 'Object';
+            return isLineTest(obj) ? 'Line test' : typeLabels[obj.type] || 'Object';
         }
 
         onCanvasDblClick(e) {
@@ -1689,12 +1700,12 @@
             this.updateColorNotes();
             this.dom.exportBtn.classList.toggle('blocked', needs.length > 0);
             this.dom.exportBtn.disabled = !needs.length && !ready.length && !test;
-            this.dom.exportBtn.textContent = test ? 'Export shade test' : needs.length ? 'Set the missing numbers'
+            this.dom.exportBtn.textContent = test ? `Export ${testName(test)}` : needs.length ? 'Set the missing numbers'
                 : this.board ? 'Choose a position to export' : 'Export G-code';
             this.dom.exportStatus.textContent = needs.length ? this.needsText(needs)
-                : test ? (S.needs(test).length ? 'The shade test has an empty number.' : 'Shade test ready. Check its numbers first.')
+                : test ? (S.needs(test).length ? `The ${testName(test)} has an empty number.` : `The ${testName(test)} is ready. Check its numbers first.`)
                 : !ready.length ? 'Add something to burn first.'
-                : `${ready.length} item${ready.length === 1 ? '' : 's'} ready with your numbers.${tests.length ? ' The shade test is left out.' : ''}`;
+                : `${ready.length} item${ready.length === 1 ? '' : 's'} ready with your numbers.${tests.length > 1 ? ' The tests are left out.' : tests.length ? ` The ${testName(tests[0])} is left out.` : ''}`;
             this.dom.exportStatus.className = `export-status ${needs.length ? 'needs' : ready.length ? 'ready' : ''}`;
             const warn = document.getElementById('export-warning');
             warn.textContent = over.length ? `${over.length === 1 ? `“${over[0].name}” goes` : `${over.length} items go`} past the edge of the build plate.` : '';
@@ -1920,6 +1931,17 @@
             const pick = o => { const n = o && o.type !== 'shadetest' ? S.fillNumbers(o) : null; return S.isSet(n) ? n : null; };
             const source = [from, this.objects.find(o => o.id === this.selectedId), ...this.objects.filter(o => o.type === 'image'), ...this.objects].find(pick);
             this.addObject({ type: 'shadetest', mode: 'engrave', x: 5, y: 0, test: { ...S.testDefaults(pick(source)), source: source ? source.name : '' } }, true);
+            this.placeTest();
+        }
+
+        // Outlined squares: shows how lines look and which numbers cut through.
+        addLineTest() {
+            this.addObject({ type: 'shadetest', mode: 'cut', x: 5, y: 0, test: S.lineTestDefaults() }, true);
+            this.placeTest();
+        }
+
+        // Finishes adding the newest item, a test.
+        placeTest() {
             const obj = this.objects[this.objects.length - 1];
             // Front left of the plate, where scrap is easy to place.
             // The next one goes above the tests already there, while there is room.
@@ -1934,17 +1956,19 @@
 
         sizeShadeTest(obj) {
             const t = obj.test;
-            obj.width = 11 + t.steps * (t.patch + 1);
-            obj.height = 5 + t.rows * (t.patch + 1);
+            obj.width = 11 + t.steps * (t.patch + testGap(t));
+            obj.height = 5 + t.rows * (t.patch + testGap(t));
         }
 
         // Patches and labels as plain boxes and texts, not turned yet.
         shadeTestLayout(obj) {
             const t = obj.test, grid = S.testGrid(t);
             if (!grid) return [];
-            const parts = [], pitch = t.patch + 1;
+            const parts = [], pitch = t.patch + testGap(t);
             // Labels use the middle power and the slowest speed, to stay readable.
             const ink = { mode: 'engrave', power: grid.powers[Math.floor(grid.powers.length / 2)], speed: Math.min(...grid.speeds), passes: t.passes };
+            // Cutting speeds would scorch filled letters: burn those faster, once.
+            if (t.lines) Object.assign(ink, { speed: Math.round(Math.max(ink.speed, ink.power / 0.03)), passes: 1 });
             const label = (text, x, y) => {
                 const o = { type: 'text', text, fontSize: 2.5, x, y, ...ink };
                 this.measureTextObject(o);
@@ -1954,7 +1978,7 @@
             grid.speeds.forEach((speed, r) => {
                 const y = obj.y + 5 + r * pitch;
                 label(String(speed), obj.x, y + (t.patch - 3) / 2);
-                grid.powers.forEach((power, c) => parts.push({ type: 'rect', mode: 'engrave', x: obj.x + 11 + c * pitch, y, width: t.patch, height: t.patch, power, speed, passes: t.passes }));
+                grid.powers.forEach((power, c) => parts.push({ type: 'rect', mode: t.lines ? 'cut' : 'engrave', x: obj.x + 11 + c * pitch, y, width: t.patch, height: t.patch, power, speed, passes: t.passes }));
             });
             return parts;
         }
@@ -1970,6 +1994,7 @@
         shadeTestToSVG(o, rt) {
             const parts = this.shadeTestLayout(o), wood = this.currentWood();
             const ink = p => {
+                if (o.test.lines) return `fill="none" stroke="#2b1a0e" stroke-width="0.3" stroke-opacity="${fmt(Math.max(0.15, Math.sqrt(dose(p) / most)))}"`;
                 const hit = this.woodColor(p);
                 return hit ? `fill="${hit.color}"` : `fill="#2b1a0e" fill-opacity="${fmt(dose(p) / most)}"`;
             };
@@ -1986,11 +2011,11 @@
                 <label class="num-field"><span>${label}</span>
                     <input type="number" inputmode="decimal" ${attrs} data-test="${key}"${required ? ' data-required placeholder="Set this"' : ''} value="${t[key] == null ? '' : fmt(t[key])}"></label>`;
             return `
-                <p class="panel-hint">${t.source ? `Filled in from “${escapeHtml(t.source)}”.` : 'A wide starting range, not tuned to your laser: lower the power if yours is strong.'} Burn it on scrap of the same material and stay with the laser.</p>
+                <p class="panel-hint">${t.lines ? 'Outlined squares: more power to the right, one row per speed. Squares that drop out were cut through. A wide starting range, not tuned to your laser. Burn it on scrap of the wood you will cut and stay with the laser.</p>' : `${t.source ? `Filled in from “${escapeHtml(t.source)}”.` : 'A wide starting range, not tuned to your laser: lower the power if yours is strong.'} Burn it on scrap of the same material and stay with the laser.</p>`}
                 <div class="num-grid">
-                    ${box('from', 'Lightest power (%)', 'min="0" max="100" step="any"', true)}
-                    ${box('to', 'Darkest power (%)', 'min="0" max="100" step="any"', true)}
-                    ${box('steps', 'Shades', 'min="2" max="20" step="1"')}
+                    ${box('from', t.lines ? 'Lowest power (%)' : 'Lightest power (%)', 'min="0" max="100" step="any"', true)}
+                    ${box('to', t.lines ? 'Highest power (%)' : 'Darkest power (%)', 'min="0" max="100" step="any"', true)}
+                    ${box('steps', t.lines ? 'Powers to try' : 'Shades', 'min="2" max="20" step="1"')}
                     ${box('rows', 'Speeds to try', 'min="1" max="8" step="1"')}
                     ${t.rows > 1 ? box('slow', 'Slowest (mm/min)', 'min="0" step="any"', true) : ''}
                     ${box('fast', t.rows > 1 ? 'Fastest (mm/min)' : 'Speed (mm/min)', 'min="0" step="any"', true)}
@@ -2037,12 +2062,24 @@
             }
             const b = app.rotatedBBox(test);
             if (b.x < -0.01 || b.y < -0.01 || b.x + b.w > app.bed.x + 0.01 || b.y + b.h > app.bed.y + 0.01) {
-                alert('The shade test goes past the edge of the build plate. Move it, or use fewer or smaller squares.');
+                alert(`The ${testName(test)} goes past the edge of the build plate. Move it, or use fewer or smaller squares.`);
                 return;
             }
-            await this.saveGC(await app.jobGcode([test]), 'shade-test.gc');
+            if (app.testTooClose(test) && !confirm('This test is so close to the edge of the build plate that the laser has no room to run past the squares, so their edges can burn too deep. Move it away from the edge to fix that.\n\nExport it anyway?')) return;
+            await this.saveGC(await app.jobGcode([test]), isLineTest(test) ? 'line-test.gc' : 'shade-test.gc');
+            if (isLineTest(test)) return;
             // So that a photo of it can be read later, without the project.
             try { localStorage.setItem(LAST_TEST_KEY, JSON.stringify(obj.test)); } catch (_e) {}
+        }
+
+        // Whether the plate's edge leaves a row less than 5 mm (more when fast) to
+        // run past its squares.
+        testTooClose(obj) {
+            const t = obj.test;
+            if (t.lines) return false;
+            const left = obj.x + 11, right = obj.x + obj.width - testGap(t), need = Math.max(5, runUpLength(Math.max(t.slow, t.fast)));
+            return [obj.y + 5, obj.y + obj.height].some(y =>
+                left - this.runUp(obj, left, y, -1, need) < need - 0.01 || this.runUp(obj, right, y, 1, need) - right < need - 0.01);
         }
 
         onShadeInput(obj, el) {
@@ -3102,7 +3139,12 @@
                     lines.push(`; Label ${part.text}`, 'M3 S0');
                     for (const line of await this.generateObjectMoves(part)) lines.push(line);
                 }
-                return lines.concat(this.shadeRowMoves(obj));
+                if (!isLineTest(obj)) return lines.concat(this.shadeRowMoves(obj));
+                // Outlines burn just like a box drawn on the plate.
+                for (const part of this.shadeTestParts(obj).filter(p => p.type === 'rect')) {
+                    lines.push(`; Outline ${fmt(part.power)}% at ${fmt(part.speed)} mm/min`, 'M3 S0', ...this.generateRectMoves(part), 'M5');
+                }
+                return lines;
             }
             return [];
         }
@@ -3331,13 +3373,13 @@
         // square but the speed never does, so each square really is burned at the
         // speed on its label.
         shadeRowMoves(obj) {
-            const t = obj.test, grid = S.testGrid(t), lines = [], pitch = t.patch + 1;
+            const t = obj.test, grid = S.testGrid(t), lines = [], pitch = t.patch + testGap(t);
             const at = (cmd, x, y, rest) => {
                 const p = this.mp(obj, x, y);
                 return `${cmd} X${fmt(p.x)} Y${fmt(p.y)}${rest}`;
             };
             grid.speeds.forEach((speed, r) => {
-                const F = ` F${fmt(speed)}`, lead = runUpLength(speed);
+                const F = ` F${fmt(speed)}`, lead = testRunUp(speed);
                 lines.push(`; ${fmt(grid.powers[0])}-${fmt(grid.powers[grid.powers.length - 1])}% at ${fmt(speed)} mm/min`, 'M3 S0');
                 for (let pass = 0; pass < (t.passes || 1); pass++) {
                     for (let k = 0; k < Math.round(t.patch / 0.1); k++) {
@@ -3551,8 +3593,8 @@
         // Feed time in seconds; image pixels are measured asynchronously below.
         estimateObjectSeconds(obj) {
             if (obj.type === 'shadetest') {
-                const t = obj.test, gaps = S.testGrid(t).speeds.reduce((sum, v) =>
-                    sum + (t.steps - 1 + 2 * runUpLength(v)) * t.patch * 10 / v * 60 * t.passes, 0);
+                const t = obj.test, gaps = t.lines ? 0 : S.testGrid(t).speeds.reduce((sum, v) =>
+                    sum + (t.steps - 1 + 2 * testRunUp(v) - 2 * t.steps * runUpLength(v)) * t.patch * 10 / v * 60 * t.passes, 0);
                 return this.shadeTestParts(obj).reduce((sum, p) => sum + this.estimateObjectSeconds(p), gaps);
             }
             if (!Number.isFinite(obj.speed) || obj.speed <= 0 ||
@@ -3802,7 +3844,8 @@
                 case 'polyline': return `<svg ${attrs}><polyline points="3 21 9 3 15 21 21 9"/></svg>`;
                 case 'image': return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
                 case 'vector': return `<svg ${attrs}><path d="M4 20c4-1 6-6 8-10s4-6 8-6"/><circle cx="4" cy="20" r="1.5"/><circle cx="20" cy="4" r="1.5"/></svg>`;
-                case 'shadetest': return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/><rect x="15" y="3" width="6" height="18" fill="currentColor"/></svg>`;
+                case 'shadetest': if (isLineTest(obj)) return `<svg ${attrs}><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>`;
+                    return `<svg ${attrs}><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/><rect x="15" y="3" width="6" height="18" fill="currentColor"/></svg>`;
                 default: return `<svg ${attrs}><circle cx="12" cy="12" r="3"/></svg>`;
             }
         }
@@ -4343,7 +4386,7 @@
 
         // The test in the photo: the one on the plate, else the last one exported.
         photoTest() {
-            const on = this.objects.filter(o => o.type === 'shadetest');
+            const on = this.objects.filter(o => o.type === 'shadetest' && !isLineTest(o));
             const obj = on.find(o => o.id === this.selectedId) || on[on.length - 1];
             if (obj) return { ...obj.test };
             try {
