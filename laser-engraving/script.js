@@ -5324,8 +5324,11 @@
         // Says in the position list which edge the coloured line is.
         boardEdgeHTML(t, edge) {
             if (!edge) return '<p>No straight cut edge here to line up on.</p>';
-            const what = this.boardJob.plates ? 'plate' : 'position';
-            return `<p><span class="edge-key" style="background:${edgeColor(t.n)}"></span>Lines up on this colour's edge in the drawing: ${Math.round(Math.hypot(edge.x1 - edge.x0, edge.y1 - edge.y0))} mm, ${edge.seam ? `starting on the cut from an earlier ${what}` : `the longest straight edge this ${what} cuts`}.</p>`;
+            const what = this.boardJob.plates ? 'plate' : 'position', o = edge.overlap;
+            const length = Math.round(Math.hypot(edge.x1 - edge.x0, edge.y1 - edge.y0));
+            return o && o.length >= 0.1
+                ? `<p><span class="edge-key" style="background:${edgeColor(t.n)}"></span>Lines up where this colour is in the drawing: ${o.length.toFixed(1)} mm of the cut from an earlier ${what}. The beam runs on from there, ${length} mm in all.</p>`
+                : `<p>The straight edge beam runs along the longest straight edge this ${what} cuts, ${length} mm. It touches no earlier cut.</p>`;
         }
 
         renderBoardLayer() {
@@ -5350,13 +5353,16 @@
                 svg += `<path d="M${fmt(h.x - h.r * 2.5)} ${fmt(h.y)}H${fmt(h.x + h.r * 2.5)}M${fmt(h.x)} ${fmt(h.y - h.r * 2.5)}V${fmt(h.y + h.r * 2.5)}" stroke="#f472b6" stroke-width="1" ${ns}/>`;
                 svg += `<text x="${fmt(h.x + h.r * 2 + 1)}" y="${fmt(h.y - h.r * 2 - 1)}" font-size="${fmt(font)}" fill="#f472b6" font-family="sans-serif" font-weight="700">${h.label}</text>`;
             }
-            this.boardEdges(p).forEach((e, i) => {
-                if (!e) return;
+            // Only the piece of an earlier cut that a position lines up on is coloured,
+            // not the whole edge the beam runs along.
+            this.boardEdges(p).forEach((edge, i) => {
+                const e = edge && edge.overlap;
+                if (!e || e.length < 0.1) return;
                 const t = p.tiles[i], color = edgeColor(t.n), flat = Math.abs(e.x1 - e.x0) >= Math.abs(e.y1 - e.y0);
                 const mx = (e.x0 + e.x1) / 2, my = (e.y0 + e.y1) / 2, size = font * 0.9;
-                // The label sits beside the line, on the side of the position's middle.
+                // The label sits beside it, on the side of the position's middle.
                 const x = flat ? mx : mx + (mx < t.rect.x + t.rect.w / 2 ? size : -size), y = flat ? my + (my < t.rect.y + t.rect.h / 2 ? size : -size) : my;
-                svg += `<line x1="${fmt(e.x0)}" y1="${fmt(e.y0)}" x2="${fmt(e.x1)}" y2="${fmt(e.y1)}" stroke="${color}" stroke-width="5" stroke-linecap="round" ${ns}/>`;
+                svg += `<line x1="${fmt(e.x0)}" y1="${fmt(e.y0)}" x2="${fmt(e.x1)}" y2="${fmt(e.y1)}" stroke="${color}" stroke-width="6" ${ns}/>`;
                 svg += `<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(size)}"${flat ? '' : ` transform="rotate(-90 ${fmt(x)} ${fmt(y)})"`} text-anchor="middle" dominant-baseline="middle" fill="${color}" stroke="#18181b" stroke-width="${fmt(size * 0.25)}" stroke-linejoin="round" paint-order="stroke" font-family="sans-serif" font-weight="700">${this.boardJob.plates ? 'Plate' : 'Position'} ${t.n} lines up here</text>`;
             });
             layer.innerHTML = svg;

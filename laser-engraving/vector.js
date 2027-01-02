@@ -1087,9 +1087,9 @@
     }
 
     // The straight cut edge to line position index i up on, as
-    // { x0, y0, x1, y1, seam }, or null: the longest one. From the second position
+    // { x0, y0, x1, y1, seam, overlap }, or null: the longest one. From the second position
     // on, one that carries on an earlier position's cut wins (seam), and it starts
-    // a little back on that cut, as far as this position reaches.
+    // a little back on that cut, as far as this position reaches (overlap).
     function straightEdge(split, plan, i) {
         const isCut = cutRunTest(split.flat());
         const edges = runs => runs.filter(isCut).flatMap(straightParts);
@@ -1112,7 +1112,7 @@
                     if (dy > 1e-9) back = Math.min(back, (y0 - u.y) / dy);
                     if (dy < -1e-9) back = Math.min(back, (y0 - u.y - u.h) / dy);
                     back = Math.max(0, back);
-                    return { x0: x0 - dx * back, y0: y0 - dy * back, x1, y1, seam: true };
+                    return { x0: x0 - dx * back, y0: y0 - dy * back, x1, y1, seam: true, overlap: { x0: x0 - dx * back, y0: y0 - dy * back, x1: x0, y1: y0, length: back } };
                 }
             }
         }

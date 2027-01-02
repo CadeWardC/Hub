@@ -250,6 +250,9 @@ test('the straight edge to line up on carries on the last cut, else it is the lo
     assert.equal(two.seam, true);
     assert.ok(two.x0 < seam - 1 && two.x0 >= plan.tiles[1].win.x + 1.5 - 1e-6);
     close(two.x1, 649, 1e-6);
+    // Only the piece on the earlier cut counts as the overlap.
+    assert.deepEqual([two.overlap.x0, two.overlap.x1], [two.x0, seam]);
+    close(two.overlap.length, seam - two.x0, 1e-6);
     close(two.y0, two.y1, 1e-6);
     // One plate: the whole left edge in one piece, though the path starts halfway.
     const one = { tiles: [{ win: { x: 0, y: 0, w: 400, h: 415 } }] };
