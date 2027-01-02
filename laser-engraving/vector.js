@@ -1057,6 +1057,69 @@
         });
     }
 
+    // Straight stretches of a traced run as [x0, y0, x1, y1]: moves that follow
+    // on from each other and stay within 0.1 mm of one line. An outline may start
+    // halfway along an edge, so a closed run is read past its start.
+    function straightParts(run) {
+        const segs = powered(run), n = segs.length, out = [];
+        if (!n) return out;
+        const joins = (a, b) => Math.hypot(a.x1 - b.x0, a.y1 - b.y0) < 1e-3;
+        const list = n > 1 && joins(segs[n - 1], segs[0]) ? segs.concat(segs) : segs;
+        for (let a = 0; a < n;) {
+            const s = list[a], mids = [];
+            let b = a;
+            while (b + 1 < list.length && b + 1 - a < n && joins(list[b], list[b + 1])) {
+                const e = list[b + 1], dx = e.x1 - s.x0, dy = e.y1 - s.y0, len = Math.hypot(dx, dy);
+                mids.push([e.x0, e.y0]);
+                let past = 0;
+                if (len < 1e-6 || !mids.every(([x, y]) => {
+                    const along = ((x - s.x0) * dx + (y - s.y0) * dy) / len, off = Math.abs((x - s.x0) * dy - (y - s.y0) * dx) / len;
+                    const ok = off <= 0.1 && along >= past - 1e-3 && along <= len + 1e-3;
+                    past = along;
+                    return ok;
+                })) break;
+                b++;
+            }
+            out.push([s.x0, s.y0, list[b].x1, list[b].y1]);
+            a = b + 1;
+        }
+        return out;
+    }
+
+    // The straight cut edge to line position index i up on, as
+    // { x0, y0, x1, y1, seam }, or null: the longest one. From the second position
+    // on, one that carries on an earlier position's cut wins (seam), and it starts
+    // a little back on that cut, as far as this position reaches.
+    function straightEdge(split, plan, i) {
+        const isCut = cutRunTest(split.flat());
+        const edges = runs => runs.filter(isCut).flatMap(straightParts);
+        const len = e => Math.hypot(e[2] - e[0], e[3] - e[1]);
+        const mine = edges(split[i]).filter(e => len(e) >= 10).sort((a, b) => len(b) - len(a));
+        if (!mine.length) return null;
+        const u = inset(plan.tiles[i].win, 1.5);
+        const before = edges(split.slice(0, i).flat());
+        for (const e of mine) {
+            if (len(e) < 30) break;
+            for (const [x0, y0, x1, y1] of [e, [e[2], e[3], e[0], e[1]]]) {
+                const L = len(e), dx = (x1 - x0) / L, dy = (y1 - y0) / L;
+                for (const p of before) for (const [nx, ny, fx, fy] of [p, [p[2], p[3], p[0], p[1]]]) {
+                    if (Math.hypot(nx - x0, ny - y0) > 1e-2) continue;
+                    // How far that cut runs straight back from here.
+                    let back = (x0 - fx) * dx + (y0 - fy) * dy;
+                    if (back < 1 || Math.abs((fx - x0) * dy - (fy - y0) * dx) > 0.1) continue;
+                    if (dx > 1e-9) back = Math.min(back, (x0 - u.x) / dx);
+                    if (dx < -1e-9) back = Math.min(back, (x0 - u.x - u.w) / dx);
+                    if (dy > 1e-9) back = Math.min(back, (y0 - u.y) / dy);
+                    if (dy < -1e-9) back = Math.min(back, (y0 - u.y - u.h) / dy);
+                    back = Math.max(0, back);
+                    return { x0: x0 - dx * back, y0: y0 - dy * back, x1, y1, seam: true };
+                }
+            }
+        }
+        const [x0, y0, x1, y1] = mine[0];
+        return { x0, y0, x1, y1, seam: false };
+    }
+
     const fmtNum = v => String(Math.round(v * 10) / 10);
 
     // ---------- Position -> machine coordinates ----------
@@ -1095,7 +1158,7 @@
     const api = {
         parseTransform, pathToSubpaths, parseSvgElement, parseSvgText, dropRepeatedAttributes, burnBounds, normColor, lengthToMM,
         scanFill, ringLength, ringArea, layersBBox, movesToRuns, clipT, planBoard, planPlates, plateGrid, plateBoard, endPoints, splitRuns, runUpLength,
-        toMachine, correction, circlePoints, unionBox, isLineRun, cutRunTest, alignPoints
+        toMachine, correction, circlePoints, unionBox, isLineRun, cutRunTest, alignPoints, straightEdge
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     root.LaserVector = api;

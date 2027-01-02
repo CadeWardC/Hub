@@ -1033,6 +1033,7 @@ body {
 }
 .board-position-head .prop-mode-btn { width: auto; flex: none; }
 .board-positions .prop-mode-btn { margin-top: 0.35rem; }
+.edge-key { display: inline-block; width: 1.5rem; height: 5px; margin-right: 0.4rem; border-radius: 3px; vertical-align: middle; }
 .board-measure { margin-top: 0.4rem; }
 .board-measure summary { cursor: pointer; color: #a1a1aa; }
 .board-warning {

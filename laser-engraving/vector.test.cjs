@@ -238,6 +238,31 @@ test('build plates sit side by side at full size and lose nothing', () => {
     assert.equal(cols(-20, 100), 2);
 });
 
+test('the straight edge to line up on carries on the last cut, else it is the longest', () => {
+    const run = pts => ({ segs: pts.slice(1).map((p, i) => ({ x0: pts[i][0], y0: pts[i][1], x1: p[0], y1: p[1], s: 500, f: 100 })) });
+    const plan = V.planPlates({ laser: { w: 400, h: 415 }, items: [{ x: 14, y: 20, w: 635, h: 300 }], marginX: 5, marginY: 1.5 });
+    // The outline starts halfway along its left edge, and plate 2's own right
+    // edge is longer than the two that cross the seam.
+    const outline = run([[14, 150], [14, 20], [649, 20], [649, 320], [14, 320], [14, 150]]);
+    const split = V.splitRuns([outline], plan, { marginX: 5, marginY: 1.5 });
+    const round = e => [e.x0, e.y0, e.x1, e.y1].map(v => Math.round(v * 100) / 100);
+    const two = V.straightEdge(split, plan, 1), seam = plan.tiles[1].rect.x;
+    assert.equal(two.seam, true);
+    assert.ok(two.x0 < seam - 1 && two.x0 >= plan.tiles[1].win.x + 1.5 - 1e-6);
+    close(two.x1, 649, 1e-6);
+    close(two.y0, two.y1, 1e-6);
+    // One plate: the whole left edge in one piece, though the path starts halfway.
+    const one = { tiles: [{ win: { x: 0, y: 0, w: 400, h: 415 } }] };
+    const tall = V.straightEdge([[run([[14, 150], [14, 20], [100, 20], [100, 320], [14, 320], [14, 150]])]], one, 0);
+    assert.equal(tall.seam, false);
+    assert.equal(Math.abs(tall.y1 - tall.y0), 300);
+    const left = V.straightEdge([[run([[14, 150], [14, 20], [90, 100], [14, 320], [14, 150]])]], one, 0);
+    assert.deepEqual(round(left), [14, 320, 14, 20]);
+    // A circle and a filled area have no edge to follow.
+    assert.equal(V.straightEdge([[run(V.circlePoints(100, 100, 20, 48))]], one, 0), null);
+    assert.equal(V.straightEdge([[run([[10, 10], [200, 10]])]], one, 0), null);
+});
+
 test('the four ends of a position are its outermost points', () => {
     const run = pts => ({ segs: pts.slice(1).map((p, i) => ({ x0: pts[i][0], y0: pts[i][1], x1: p[0], y1: p[1], s: 500, f: 100 })) });
     const ends = pts => V.endPoints([run(pts)]);

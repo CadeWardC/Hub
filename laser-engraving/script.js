@@ -324,6 +324,11 @@
         // Stop at each alignment point and after the cut outline until the laser's button is pressed (M0).
         pause: true
     };
+    // Alignment edges on the canvas, one colour per position. Not red (cuts
+    // through), blue (plates), pink (holes) or gold (selected work area).
+    const EDGE_COLORS = ['#22c55e', '#e879f9', '#22d3ee', '#fb923c', '#a3e635', '#a78bfa'];
+    const edgeColor = n => EDGE_COLORS[(n - 1) % EDGE_COLORS.length];
+
     function loadBoardJob() {
         try {
             const raw = JSON.parse(localStorage.getItem(BOARD_KEY) || 'null');
@@ -5292,6 +5297,37 @@
             }, 250);
         }
 
+        // The straight edge each position lines up on (V.straightEdge), or null per
+        // position. Only traced lines are generated, so it is quick enough to draw.
+        boardEdges(plan) {
+            if (this.edgeCache && this.edgeCache.plan === plan) return this.edgeCache.edges;
+            const runs = [];
+            this.noArcs = true;
+            try {
+                for (const o of this.readiness().ready) {
+                    let body = [];
+                    if (o.type === 'vector') body = this.generateVectorMoves({ ...o, ops: o.ops.map(op => op.op === 'line' ? op : { ...op, op: 'off' }) });
+                    else if (o.type === 'polyline') body = this.generatePolylineMoves(o);
+                    else if (o.type === 'rect' && o.mode === 'cut') body = this.generateRectMoves(o);
+                    else if (o.type === 'ellipse' && o.mode === 'cut') body = this.generateEllipseMoves(o);
+                    runs.push(...V.movesToRuns(body, (mx, my) => [mx, this.bed.y - my]));
+                }
+            } finally {
+                this.noArcs = false;
+            }
+            const split = V.splitRuns(runs, plan, { marginX: this.boardJob.marginX, marginY: 1.5 });
+            const edges = plan.tiles.map((t, i) => V.straightEdge(split, plan, i));
+            this.edgeCache = { plan, edges };
+            return edges;
+        }
+
+        // Says in the position list which edge the coloured line is.
+        boardEdgeHTML(t, edge) {
+            if (!edge) return '<p>No straight cut edge here to line up on.</p>';
+            const what = this.boardJob.plates ? 'plate' : 'position';
+            return `<p><span class="edge-key" style="background:${edgeColor(t.n)}"></span>Lines up on this colour's edge in the drawing: ${Math.round(Math.hypot(edge.x1 - edge.x0, edge.y1 - edge.y0))} mm, ${edge.seam ? `starting on the cut from an earlier ${what}` : `the longest straight edge this ${what} cuts`}.</p>`;
+        }
+
         renderBoardLayer() {
             const layer = this.dom.boardLayer;
             if (!layer) return;
@@ -5314,6 +5350,15 @@
                 svg += `<path d="M${fmt(h.x - h.r * 2.5)} ${fmt(h.y)}H${fmt(h.x + h.r * 2.5)}M${fmt(h.x)} ${fmt(h.y - h.r * 2.5)}V${fmt(h.y + h.r * 2.5)}" stroke="#f472b6" stroke-width="1" ${ns}/>`;
                 svg += `<text x="${fmt(h.x + h.r * 2 + 1)}" y="${fmt(h.y - h.r * 2 - 1)}" font-size="${fmt(font)}" fill="#f472b6" font-family="sans-serif" font-weight="700">${h.label}</text>`;
             }
+            this.boardEdges(p).forEach((e, i) => {
+                if (!e) return;
+                const t = p.tiles[i], color = edgeColor(t.n), flat = Math.abs(e.x1 - e.x0) >= Math.abs(e.y1 - e.y0);
+                const mx = (e.x0 + e.x1) / 2, my = (e.y0 + e.y1) / 2, size = font * 0.9;
+                // The label sits beside the line, on the side of the position's middle.
+                const x = flat ? mx : mx + (mx < t.rect.x + t.rect.w / 2 ? size : -size), y = flat ? my + (my < t.rect.y + t.rect.h / 2 ? size : -size) : my;
+                svg += `<line x1="${fmt(e.x0)}" y1="${fmt(e.y0)}" x2="${fmt(e.x1)}" y2="${fmt(e.y1)}" stroke="${color}" stroke-width="5" stroke-linecap="round" ${ns}/>`;
+                svg += `<text x="${fmt(x)}" y="${fmt(y)}" font-size="${fmt(size)}"${flat ? '' : ` transform="rotate(-90 ${fmt(x)} ${fmt(y)})"`} text-anchor="middle" dominant-baseline="middle" fill="${color}" stroke="#18181b" stroke-width="${fmt(size * 0.25)}" stroke-linejoin="round" paint-order="stroke" font-family="sans-serif" font-weight="700">${this.boardJob.plates ? 'Plate' : 'Position'} ${t.n} lines up here</text>`;
+            });
             layer.innerHTML = svg;
         }
 
@@ -5410,6 +5455,7 @@
                     <h3>${plates ? 'Plates' : 'Positions'}${p && p.tiles.length ? ` (${p.tiles.length})` : ''}</h3>
                     ${(p ? p.warnings : []).map(w => `<p class="board-warning">${escapeHtml(w)}</p>`).join('')}
                     <ol class="board-positions">`;
+                const edges = p && p.tiles.length ? this.boardEdges(p) : [];
                 for (const t of (p ? p.tiles : [])) {
                     const fromLeft = t.win.x, fromBottom = this.board.y - (t.win.y + t.win.h);
                     const m = this.boardMeasured[t.n] || {};
@@ -5424,6 +5470,8 @@
                             <div class="board-position-head"><strong>${t.n} · ${escapeHtml(t.name)}</strong>
                                 <button class="prop-mode-btn" data-board-act="show" data-n="${t.n}">Show work area</button></div>
                             <p>${where}</p>
+                            ${needs.length ? '' : this.boardEdgeHTML(t, edges[t.n - 1])}
+                            <button class="prop-mode-btn" data-board-act="edge" data-n="${t.n}"${blocked || (edges[t.n - 1] ? '' : ' disabled')}>Download straight edge alignment</button>
                             <button class="prop-mode-btn" data-board-act="ends" data-n="${t.n}"${blocked}>Download 4 ends alignment</button>
                             ${t.n > 1 ? `<button class="prop-mode-btn" data-board-act="check" data-n="${t.n}"${blocked}>${plates ? 'Download seam alignment (where the last cuts ended)' : 'Download alignment check (4 points)'}</button>` : ''}
                             ${t.alignHoles.length ? `
@@ -5446,6 +5494,7 @@
                 </section>
                 <section class="board-section">
                     <h3>How to run it</h3>
+                    <p class="panel-hint">Straight edge alignment: the faint beam runs along one straight cut edge, waits a second at the end, runs back and keeps going for about 5 minutes. Nudge the laser or the wood until the beam stays on the edge all the way, then stop the job. From the second position on it starts on the last cut, when a straight cut crosses the seam.</p>
                     <ol class="board-steps">${plates ? `
                         <li>Clamp the wood flat so it can't move during a position.</li>
                         <li>Plate 1: place the laser and focus. Run its 4 ends alignment: the laser goes to the four outermost points of that plate's work, marks a faint cross and waits at each. Check the spot, then press the laser's button to go to the next. If one is off the wood, move the laser and run it again.</li>
@@ -5531,7 +5580,7 @@
                 this.renderBoardLayer();
                 this.dom.boardBody.querySelectorAll('.board-position').forEach(li =>
                     li.classList.toggle('focus', Number(li.dataset.boardFocus) === this.boardFocus));
-            } else if (act === 'tile' || act === 'check' || act === 'ends') {
+            } else if (act === 'tile' || act === 'check' || act === 'ends' || act === 'edge') {
                 this.downloadBoardFile(act, n, btn);
             }
         }
@@ -5544,9 +5593,9 @@
             btn.disabled = true;
             if (status) status.textContent = `Preparing position ${n}…`;
             try {
-                const out = kind === 'ends' ? await this.boardEndsGcode(plan, tile) : kind === 'check' ? await this.boardCheckGcode(plan, tile) : await this.boardTileGcode(plan, tile);
+                const out = kind === 'edge' ? await this.boardEdgeGcode(plan, tile) : kind === 'ends' ? await this.boardEndsGcode(plan, tile) : kind === 'check' ? await this.boardCheckGcode(plan, tile) : await this.boardTileGcode(plan, tile);
                 const base = plan.plates ? 'plate' : 'board-position';
-                const name = kind === 'ends' ? `${base}-${n}-4-ends-alignment.gc` : kind === 'check' ? `${base}-${n}-alignment-check.gc` : `${base}-${n}-of-${plan.tiles.length}.gc`;
+                const name = kind === 'edge' ? `${base}-${n}-edge-alignment.gc` : kind === 'ends' ? `${base}-${n}-4-ends-alignment.gc` : kind === 'check' ? `${base}-${n}-alignment-check.gc` : `${base}-${n}-of-${plan.tiles.length}.gc`;
                 this.downloadGC(out.text, name);
                 if (status) status.textContent = out.warning || `Downloaded ${name}.`;
                 if (out.warning) alert(out.warning);
@@ -5712,6 +5761,32 @@
                 ...this.boardPointMoves(points, w, true),
                 'M5', 'M9', 'G0 X0 Y0'];
             const warning = w.outside() ? 'The 4 ends alignment goes outside the laser work area: check the run-up room and laser size.' : '';
+            return { text: out.join('\n'), warning };
+        }
+
+        // Runs the check beam back and forth along one straight cut edge, waiting a
+        // second at each end, for about five minutes or until the job is stopped.
+        async boardEdgeGcode(plan, tile) {
+            const { needs } = this.readiness();
+            if (needs.length) throw new Error(`Set the power and speed for “${needs[0].name}” first.`);
+            const e = this.boardEdges(plan)[tile.n - 1];
+            if (!e) throw new Error(`Position ${tile.n} cuts no straight edge of 10 mm or more. Use the 4 ends alignment instead.`);
+            const j = this.boardJob, w = this.boardWriter(tile, plan);
+            const S = Math.round(j.checkPower * 10), speed = Math.max(j.checkSpeed, 1500), F = fmt(speed);
+            const length = Math.hypot(e.x1 - e.x0, e.y1 - e.y0), trips = Math.max(3, Math.ceil(150 / (length / speed * 60 + 1)));
+            // Standing still, never more than 1%, so the ends are not scorched.
+            const wait = S > 10 ? ['S10', 'G4 P1'] : ['G4 P1'];
+            const out = [`; LaserEngraving board job: straight edge alignment for position ${tile.n} of ${plan.tiles.length} (${tile.name})`, ...w.header,
+                `; Runs the faint ${fmt(j.checkPower)}% beam along a ${fmt(length)} mm straight edge and back, ${trips} times, waiting 1 second at each end.`,
+                e.seam ? '; It starts on the cut made from an earlier position: line the beam up with that cut.' : '; This is the longest straight edge this position will cut.',
+                '; Stop the job once it is lined up.',
+                'G21', 'G90', 'G17', 'G40', 'G54', 'M5', 'S0', 'M3', 'M8', '; Design',
+                `G0 ${w.pt(e.x0, e.y0)} S0`];
+            for (let k = 0; k < trips; k++) {
+                out.push(`G1 ${w.pt(e.x1, e.y1)} S${S} F${F}`, ...wait, `G1 ${w.pt(e.x0, e.y0)} S${S} F${F}`, ...wait);
+            }
+            out.push('M5', 'M9', 'G0 X0 Y0');
+            const warning = w.outside() ? 'The straight edge alignment goes outside the laser work area: move the laser closer to the planned spot.' : '';
             return { text: out.join('\n'), warning };
         }
 
